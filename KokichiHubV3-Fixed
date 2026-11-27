@@ -1,0 +1,3333 @@
+--!nocheck
+--!nolint UnknownGlobal
+-- ^ executor script: relies on runtime-only globals (writefile, getcustomasset,
+--   syn, request, ...) and dynamic types, so the per-file type checker and the
+--   unknown-global lint are turned off. Other lints (unused vars, etc.) stay on.
+
+--[[
+================================================================================
+RIMURU BOT - DEVELOPMENT CONTEXT (for Claude continuation)
+================================================================================
+
+WHAT THIS IS:
+  Roblox multi-account bot script for "The Chosen One" (TCO), a brick-building
+  sandbox game. Controls alt accounts from main account (rlmaru_pwned).
+  Has UI panel, grief commands, server attacks, and player targeting.
+
+KEY TECHNICAL FACTS:
+  - TCO tools (Build, Delete, Paint, Shape, Shovel, Sign) obtained via ;bkit or ;btools
+  - Bots get bkit from main account via ;bkit botname (main needs admin/Arkenstone)
+  - Paint remote works on OTHER players' bricks server-side:
+      paintEvent:FireServer(part, Enum.NormalId.Top, part.Position,
+        "both " .. string.char(240,159,164,157), Color3.new(0,0,0), "neon", "")
+  - Delete tool (;dtool) has RemoteEvent: Delete > Script > Event
+    Current code fires deleteEvent:FireServer(part) but ARGS NOT VERIFIED YET
+  - workspace.Bricks has player Models (empty) + Brick Parts as siblings
+  - TCO NaN tricks: ;maptide nan, ;fog nan, ;time nan (need admin)
+
+    shadow blue:   front Color3.fromRGB(-255,-255,-255), back Color3.fromRGB(-255,-255,255)
+
+  Single-brick colors (what we use for mass grief):
+    black  = Color3.fromRGB(255, 255, 255)
+    white  = Color3.fromRGB(-255, -255, -255)
+    red    = Color3.fromRGB(255, -255, -255)
+    green  = Color3.fromRGB(-255, 255, -255)
+    blue   = Color3.fromRGB(-255, -255, 255)
+
+CONFIRMED REMOTES:
+  - Paint: tool.Script.Event:FireServer(target, surface, position, mode, color3, material, sprayText)
+  - Delete: tool.Script.Event:FireServer(target) -- UNVERIFIED, might need more args
+  - Build: unknown args
+  - Shape: unknown args (could allow resize to 0 = server-side invisible)
+
+GRIEF SEQUENCE (!end):
+  ;maptide nan â†’ ;storm â†’ ;gravity 0 â†’ player-targeted commands
+
+UI BUTTONS:
+  ATTACK section: BLIND, FREEZE, JAIL, FLING, EXPLODE, MUTE, GLITCH, CURSED,
+    LAUNCH, TOXIC BRICKS, TB0D
+  UNDO section: UNBLIND, UNFREEZE, UNJAIL, UNMUTE, HEAL
+  SERVER section: STORM, DARKNESS, FLOOD (;maptide nan), etc.
+================================================================================
+--]]
+
+--------------------------------------------------------------------------------
+-- SCRIPT GUARD
+--------------------------------------------------------------------------------
+local ENV = (typeof(getgenv) == "function" and getgenv()) or _G
+if ENV.__RimuruBotKill then
+    ENV.__RimuruBotKill()
+end
+local ALIVE = true
+ENV.__RimuruBotKill = function()
+    ALIVE = false
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        local old = cg:FindFirstChild("RimuruBotPanel")
+        if old then old:Destroy() end
+    end)
+    pcall(function()
+        local pg = game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            local old = pg:FindFirstChild("RimuruBotPanel")
+            if old then old:Destroy() end
+        end
+    end)
+end
+
+local Players = game:GetService("Players")
+local TextChatService = game:GetService("TextChatService")
+local RunService = game:GetService("RunService")
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+-- Returns an rbxasset:// path for an image/audio file, downloading it from the
+-- VPS first if the local copy is missing. This is what makes the Kokichi images
+-- and song work for ANYONE the script is shared with - not just local files.
+local KOKI_ASSET_BASE = "https://cy4n.xyz/koki/"
+local function kokiAsset(name, fresh)
+    if typeof(getcustomasset) ~= "function" then return "" end
+    local haveFile = false
+    if not fresh and typeof(isfile) == "function" then
+        local ok, res = pcall(isfile, name)
+        haveFile = ok and res == true
+    end
+    if not haveFile and typeof(writefile) == "function" then
+        local ok, body = pcall(function() return game:HttpGet(KOKI_ASSET_BASE .. name) end)
+        if ok and body and #body > 100 then pcall(writefile, name, body) end
+    end
+    local ok, asset = pcall(getcustomasset, name)
+    return (ok and asset) or ""
+end
+
+--------------------------------------------------------------------------------
+-- GAME GATE - one hub, two games. Gated by GameId (universe) so it works across
+-- a game's lobby AND its play places (TCO "XL", Carnage's round place), since
+-- every place in an experience shares one GameId. TCO code below only runs in TCO.
+--------------------------------------------------------------------------------
+local TCO_GAME = 3983828495
+local CARNAGE_GAME = 7325821778
+
+local function notifyUnsupported(title, text)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification",
+            { Title = title, Text = text, Duration = 6 })
+    end)
+end
+
+if game.GameId == CARNAGE_GAME then
+    --==========================================================================
+    -- KOKICHI.HUB V3 - CARNAGE
+    --==========================================================================
+    local StarterGui = game:GetService("StarterGui")
+    local pg = LocalPlayer:WaitForChild("PlayerGui")
+
+    local old = pg:FindFirstChild("KokichiCarnage")
+    if old then old:Destroy() end
+
+    local C_BG     = Color3.fromRGB(15, 8, 25)
+    local C_PANEL  = Color3.fromRGB(22, 12, 38)
+    local C_BTN    = Color3.fromRGB(35, 18, 55)
+    local C_ACTIVE = Color3.fromRGB(170, 60, 240)
+    local C_TEXT   = Color3.fromRGB(230, 220, 240)
+    local C_ACCENT = Color3.fromRGB(170, 60, 240)
+    local C_DARK   = Color3.fromRGB(12, 6, 20)
+
+    local function notify(title, text, dur)
+        pcall(function()
+            StarterGui:SetCore("SendNotification",
+                { Title = title, Text = text, Duration = dur or 4 })
+        end)
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "KokichiCarnage"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.new(0, 300, 0, 360)
+    panel.Position = UDim2.new(0, 40, 0.5, -180)
+    panel.BackgroundColor3 = C_PANEL
+    panel.BorderSizePixel = 0
+    panel.Active = true
+    panel.Draggable = true
+    panel.Parent = gui
+    Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 14)
+    local pStroke = Instance.new("UIStroke", panel)
+    pStroke.Color = C_ACTIVE
+    pStroke.Thickness = 2
+    pStroke.Transparency = 0.3
+
+    local bg = Instance.new("ImageLabel")
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.BackgroundTransparency = 1
+    bg.ImageTransparency = 0.88
+    bg.ScaleType = Enum.ScaleType.Crop
+    bg.ZIndex = 0
+    bg.Parent = panel
+    Instance.new("UICorner", bg).CornerRadius = UDim.new(0, 14)
+    pcall(function()
+        if typeof(getcustomasset) == "function" then
+            bg.Image = kokiAsset("kokichi_bg.jpg")
+        end
+    end)
+
+    local titleBar = Instance.new("Frame")
+    titleBar.Size = UDim2.new(1, 0, 0, 46)
+    titleBar.BackgroundColor3 = C_BG
+    titleBar.BackgroundTransparency = 0.3
+    titleBar.BorderSizePixel = 0
+    titleBar.Parent = panel
+    Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 14)
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -20, 0, 20)
+    title.Position = UDim2.new(0, 12, 0, 5)
+    title.BackgroundTransparency = 1
+    title.Text = "Kokichi.Hub V3"
+    title.TextColor3 = C_TEXT
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextSize = 17
+    title.Font = Enum.Font.GothamBold
+    title.Parent = titleBar
+
+    local credit = Instance.new("TextLabel")
+    credit.Size = UDim2.new(1, -20, 0, 13)
+    credit.Position = UDim2.new(0, 12, 0, 26)
+    credit.BackgroundTransparency = 1
+    credit.Text = "Made By Kimaru :D  -  CARNAGE"
+    credit.TextColor3 = C_ACCENT
+    credit.TextXAlignment = Enum.TextXAlignment.Left
+    credit.TextSize = 11
+    credit.Font = Enum.Font.Gotham
+    credit.Parent = titleBar
+
+    local list = Instance.new("ScrollingFrame")
+    list.Size = UDim2.new(1, -16, 1, -58)
+    list.Position = UDim2.new(0, 8, 0, 52)
+    list.BackgroundTransparency = 1
+    list.BorderSizePixel = 0
+    list.ScrollBarThickness = 4
+    list.ScrollBarImageColor3 = C_ACTIVE
+    list.CanvasSize = UDim2.new(0, 0, 0, 0)
+    list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    list.Parent = panel
+    local layout = Instance.new("UIListLayout", list)
+    layout.Padding = UDim.new(0, 8)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    Instance.new("UIPadding", list).PaddingRight = UDim.new(0, 6)
+
+    local function makeToggle(text, onChange)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, 0, 0, 40)
+        row.BackgroundColor3 = C_BTN
+        row.BorderSizePixel = 0
+        row.Parent = list
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.new(1, -70, 1, 0)
+        label.Position = UDim2.new(0, 12, 0, 0)
+        label.BackgroundTransparency = 1
+        label.Text = text
+        label.TextColor3 = C_TEXT
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextSize = 14
+        label.Font = Enum.Font.Gotham
+        label.Parent = row
+
+        local knobBg = Instance.new("TextButton")
+        knobBg.Size = UDim2.new(0, 44, 0, 22)
+        knobBg.Position = UDim2.new(1, -56, 0.5, -11)
+        knobBg.BackgroundColor3 = C_BTN
+        knobBg.Text = ""
+        knobBg.AutoButtonColor = false
+        knobBg.Parent = row
+        Instance.new("UICorner", knobBg).CornerRadius = UDim.new(1, 0)
+        local kStroke = Instance.new("UIStroke", knobBg)
+        kStroke.Color = C_ACTIVE
+        kStroke.Transparency = 0.4
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.new(0, 16, 0, 16)
+        knob.Position = UDim2.new(0, 3, 0.5, -8)
+        knob.BackgroundColor3 = C_TEXT
+        knob.BorderSizePixel = 0
+        knob.Parent = knobBg
+        Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+        local on = false
+        local function render()
+            if on then
+                knobBg.BackgroundColor3 = C_ACTIVE
+                knob.Position = UDim2.new(1, -19, 0.5, -8)
+            else
+                knobBg.BackgroundColor3 = C_BTN
+                knob.Position = UDim2.new(0, 3, 0.5, -8)
+            end
+        end
+        knobBg.MouseButton1Click:Connect(function()
+            on = not on
+            render()
+            onChange(on)
+        end)
+        render()
+        return function() return on end
+    end
+
+    local function makeButton(text, onClick)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 40)
+        btn.BackgroundColor3 = C_BTN
+        btn.Text = text
+        btn.TextColor3 = C_TEXT
+        btn.TextSize = 14
+        btn.Font = Enum.Font.GothamBold
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Parent = list
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+        btn.MouseButton1Click:Connect(function()
+            btn.BackgroundColor3 = C_ACTIVE
+            task.delay(0.15, function() btn.BackgroundColor3 = C_BTN end)
+            onClick()
+        end)
+        return btn
+    end
+
+    ---------- BLACKENED DETECTOR ----------
+    local blackenedOn
+    blackenedOn = makeToggle("Blackened Detector", function() end)
+    task.spawn(function()
+        while gui.Parent do
+            if blackenedOn() then
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    if plr:FindFirstChild("Blackened") then
+                        notify("Blackened Found", plr.Name .. " is the Blackened!", 4)
+                    end
+                end
+            end
+            task.wait(1)
+        end
+    end)
+
+    ---------- WEAPON ESP ----------
+    local WEAPON_EMOJI = {
+        Gun = "\240\159\148\171",            -- pistol
+        Knife = "\240\159\148\170",          -- knife
+        ["C9 Poison"] = "\226\152\160\239\184\143",  -- skull
+        ["Toy Hammer"] = "\240\159\148\168",  -- hammer
+        Gloves = "\240\159\165\138",         -- boxing glove
+        ["Spiky Bat"] = "\240\159\166\135",  -- bat
+        ["C4 Explosive"] = "\240\159\146\165", -- explosion
+    }
+    local espOn
+    local function updateEsp(plr)
+        if plr == LocalPlayer then return end
+        local char = plr.Character
+        if not char then return end
+        local head = char:FindFirstChild("Head")
+        if not head then return end
+        local found = {}
+        local function scan(container)
+            if not container then return end
+            for _, t in ipairs(container:GetChildren()) do
+                if t:IsA("Tool") and WEAPON_EMOJI[t.Name] then
+                    table.insert(found, WEAPON_EMOJI[t.Name])
+                end
+            end
+        end
+        scan(char)
+        scan(plr:FindFirstChildOfClass("Backpack"))
+        local tag = head:FindFirstChild("WeaponEmoji")
+        if #found > 0 then
+            local str = table.concat(found, " ")
+            if not tag then
+                tag = Instance.new("BillboardGui")
+                tag.Name = "WeaponEmoji"
+                tag.Size = UDim2.new(0, 150, 0, 50)
+                tag.StudsOffset = Vector3.new(0, 3, 0)
+                tag.AlwaysOnTop = true
+                tag.Parent = head
+                local lbl = Instance.new("TextLabel")
+                lbl.Size = UDim2.new(1, 0, 1, 0)
+                lbl.BackgroundTransparency = 1
+                lbl.TextScaled = true
+                lbl.Font = Enum.Font.GothamBold
+                lbl.TextColor3 = Color3.new(1, 1, 1)
+                lbl.Text = str
+                lbl.Parent = tag
+            else
+                tag.TextLabel.Text = str
+            end
+        elseif tag then
+            tag:Destroy()
+        end
+    end
+    espOn = makeToggle("Weapon ESP", function(state)
+        if not state then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                local char = plr.Character
+                local head = char and char:FindFirstChild("Head")
+                local tag = head and head:FindFirstChild("WeaponEmoji")
+                if tag then tag:Destroy() end
+            end
+        end
+    end)
+    RunService.RenderStepped:Connect(function()
+        if espOn() then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                updateEsp(plr)
+            end
+        end
+    end)
+
+    ---------- INVISIBLE ----------
+    local invisOn
+    local savedTransparency = {}
+    local function applyInvis(char)
+        if not char then return end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") or d:IsA("Decal") then
+                if savedTransparency[d] == nil then savedTransparency[d] = d.Transparency end
+                d.Transparency = 1
+            end
+        end
+    end
+    local function restoreInvis(char)
+        for d, t in pairs(savedTransparency) do
+            if d and d.Parent then pcall(function() d.Transparency = t end) end
+        end
+        savedTransparency = {}
+    end
+    invisOn = makeToggle("Invisible", function(state)
+        local char = LocalPlayer.Character
+        if state then applyInvis(char) else restoreInvis(char) end
+    end)
+    LocalPlayer.CharacterAdded:Connect(function(char)
+        task.wait(0.4)
+        if invisOn() then
+            savedTransparency = {}
+            applyInvis(char)
+        end
+    end)
+
+    ---------- AUTO GRAB WEAPON ----------
+    local ELECTRICAL = CFrame.new(-559.342285, 9.6931181, 116.359886)
+    local WEAPON_PRIORITY = { "Toy Hammer", "Knife", "C9 Poison", "Gun" }
+    local function findWeapon()
+        for _, name in ipairs(WEAPON_PRIORITY) do
+            local w = workspace:FindFirstChild(name)
+            if w then return w end
+        end
+        return nil
+    end
+    makeButton("Auto Grab Weapon", function()
+        local w = findWeapon()
+        if not w then notify("No Weapon", "No grabbable weapon in the map.", 3) return end
+        local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+        local hrp = char:WaitForChild("HumanoidRootPart")
+        local wpos
+        if w:IsA("Model") then
+            if not w.PrimaryPart then w.PrimaryPart = w:FindFirstChildWhichIsA("BasePart") end
+            if w.PrimaryPart then wpos = w.PrimaryPart.CFrame end
+        elseif w:IsA("BasePart") then
+            wpos = w.CFrame
+        end
+        if wpos then
+            hrp.CFrame = wpos
+            task.wait(2.3)
+            hrp.CFrame = ELECTRICAL
+        end
+    end)
+
+    ---------- TELEPORT TO ELECTRICAL ----------
+    makeButton("Teleport to Electrical", function()
+        local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+        local hrp = char:WaitForChild("HumanoidRootPart")
+        hrp.CFrame = ELECTRICAL
+        notify("Teleported", "Moved to Electrical.", 3)
+    end)
+
+    ---------- INSTANT INTERACT ----------
+    -- makes every ProximityPrompt instant (0 hold) so furniture/food open at once
+    local instantOn
+    local promptConns = {}
+    local function zeroPrompt(p)
+        if p:IsA("ProximityPrompt") then
+            if p:GetAttribute("_koki_hold") == nil then
+                p:SetAttribute("_koki_hold", p.HoldDuration)
+            end
+            p.HoldDuration = 0
+        end
+    end
+    instantOn = makeToggle("Instant Interact", function(state)
+        if state then
+            for _, p in ipairs(workspace:GetDescendants()) do zeroPrompt(p) end
+            table.insert(promptConns, workspace.DescendantAdded:Connect(function(p)
+                if instantOn() then task.defer(zeroPrompt, p) end
+            end))
+            notify("Instant Interact", "Prompts are now instant.", 3)
+        else
+            for _, c in ipairs(promptConns) do pcall(function() c:Disconnect() end) end
+            promptConns = {}
+            for _, p in ipairs(workspace:GetDescendants()) do
+                if p:IsA("ProximityPrompt") then
+                    local saved = p:GetAttribute("_koki_hold")
+                    if saved then p.HoldDuration = saved end
+                end
+            end
+        end
+    end)
+
+    ---------- INFINITE YIELD ----------
+    makeButton("Infinite Yield (Admin)", function()
+        local ok = pcall(function()
+            loadstring(game:HttpGet(
+                "https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source"))()
+        end)
+        if ok then notify("Infinite Yield", "Loaded - type a command in chat.", 4)
+        else notify("Infinite Yield", "Failed to load (HttpGet blocked?)", 4) end
+    end)
+
+    ---------- EVIL CARNAGE (full external hub) ----------
+    makeButton("Load Evil Carnage", function()
+        local ok = pcall(function()
+            loadstring(game:HttpGet(
+                "https://raw.githubusercontent.com/ItsBetter2Cheat/Carnage/refs/heads/main/EvilCarnage.txt"))()
+        end)
+        if ok then notify("Evil Carnage", "Full hub loaded.", 4)
+        else notify("Evil Carnage", "Failed to load (HttpGet blocked?)", 4) end
+    end)
+
+    -- auto-run the full Evil Carnage hub alongside this one
+    task.spawn(function()
+        local ok = pcall(function()
+            loadstring(game:HttpGet(
+                "https://raw.githubusercontent.com/ItsBetter2Cheat/Carnage/refs/heads/main/EvilCarnage.txt"))()
+        end)
+        notify("Evil Carnage", ok and "Auto-loaded." or "Auto-load failed (HttpGet?)", 4)
+    end)
+
+    notify("Kokichi.Hub V3", "CARNAGE loaded - Made By Kimaru :D", 5)
+    return
+elseif game.GameId ~= TCO_GAME then
+    notifyUnsupported("Kokichi.Hub", "This game isn't supported (TCO / CARNAGE only).")
+    return
+end
+-- past here: TCO universe only --
+
+local PREFIX = "!"
+local CHAT_DELAY = 1.5
+
+-- The MAIN account is set ABOVE the loadstring (works with the obfuscated build):
+--   getgenv().MainUser = "YourRobloxUsername"
+-- Everyone running the script puts the controller's username there. Falls back
+-- to the default below if nothing is set, so it never errors out / white-screens.
+local function getConfiguredMain()
+    local env = (typeof(getgenv) == "function") and getgenv() or _G
+    local v = env.MainUser or env.MainAccount or _G.MainUser or _G.MainAccount
+    if type(v) == "string" then
+        v = v:gsub("%s", "")
+        if #v > 0 then return v end
+    end
+    return "rlmaru_pwned"
+end
+
+local MAIN_ACCOUNT = getConfiguredMain()
+local IS_MAIN = (LocalPlayer.Name:lower() == MAIN_ACCOUNT:lower())
+
+local OwnerUsernames = {
+    "",
+    MAIN_ACCOUNT,
+}
+
+local REGISTRY_FOLDER = "rimuru_bots"
+local HEARTBEAT_TIMEOUT = 25
+
+local FILE_API = (typeof(writefile) == "function" and typeof(readfile) == "function"
+    and typeof(listfiles) == "function" and typeof(makefolder) == "function"
+    and typeof(isfolder) == "function")
+
+local function getUIParent()
+    if typeof(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then return hui end
+    end
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then return cg end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local blacklisted = { "nobody" }
+
+local function isBlacklisted(player)
+    if not player then return true end
+    local lowerName = player.Name:lower()
+    for _, bp in ipairs(blacklisted) do
+        if lowerName:sub(1, #bp) == bp:lower() then return true end
+    end
+    return false
+end
+
+local function isOwner(player)
+    if not player or isBlacklisted(player) then return false end
+    for _, name in ipairs(OwnerUsernames) do
+        if name ~= "" and player.Name:lower() == name:lower() then return true end
+    end
+    return false
+end
+
+local Bot_Plr = LocalPlayer
+local Bot_Hrp, Bot_Humanoid
+
+local function CharacterAdded(char)
+    Bot_Hrp = char:WaitForChild("HumanoidRootPart", 10)
+    Bot_Humanoid = char:WaitForChild("Humanoid", 10)
+end
+
+Bot_Plr.CharacterAdded:Connect(CharacterAdded)
+if Bot_Plr.Character then CharacterAdded(Bot_Plr.Character) end
+
+local function getPlayerByPrefix(input)
+    if not input or #input == 0 then return nil end
+    local cleaned = input:lower():gsub("%s+", "")
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower():sub(1, #cleaned) == cleaned or p.DisplayName:lower():sub(1, #cleaned) == cleaned then
+            return p
+        end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------------
+-- CHAT QUEUE
+--------------------------------------------------------------------------------
+local chatQueue = {}
+local chatQueueRunning = false
+
+local function queueChat(msg)
+    table.insert(chatQueue, msg)
+    if chatQueueRunning then return end
+    chatQueueRunning = true
+    task.spawn(function()
+        while #chatQueue > 0 do
+            local m = table.remove(chatQueue, 1)
+            pcall(function()
+                TextChatService.TextChannels.RBXGeneral:SendAsync(m)
+            end)
+            if #chatQueue > 0 then
+                task.wait(CHAT_DELAY)
+            end
+        end
+        chatQueueRunning = false
+    end)
+end
+
+local function clearQueue()
+    chatQueue = {}
+end
+
+local function sendChatMessage(msg)
+    pcall(function()
+        TextChatService.TextChannels.RBXGeneral:SendAsync(msg)
+    end)
+end
+
+local function sendChatBypass(msg)
+    local zwsp = "\226\128\139"
+    local bypassed = ""
+    for i = 1, #msg do
+        bypassed = bypassed .. msg:sub(i, i)
+        if i < #msg then bypassed = bypassed .. zwsp end
+    end
+    pcall(function()
+        TextChatService.TextChannels.RBXGeneral:SendAsync(bypassed)
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- TOAST NOTIFICATIONS (main account only)
+--------------------------------------------------------------------------------
+local function toast(text, color, duration)
+    if not IS_MAIN then return end
+    color = color or Color3.fromRGB(126, 200, 227)
+    duration = duration or 5
+    task.spawn(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "RimuruToast"
+        sg.ResetOnSpawn = false
+        sg.Parent = getUIParent()
+        local frame = Instance.new("Frame")
+        frame.Size = UDim2.new(0, 350, 0, 45)
+        frame.Position = UDim2.new(0, 12, 0, 12)
+        frame.BackgroundColor3 = Color3.fromRGB(13, 17, 23)
+        frame.BorderSizePixel = 0
+        frame.Parent = sg
+        Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+        local stroke = Instance.new("UIStroke", frame)
+        stroke.Color = color
+        stroke.Thickness = 1.5
+        stroke.Transparency = 0.3
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.new(1, -16, 1, 0)
+        label.Position = UDim2.new(0, 8, 0, 0)
+        label.BackgroundTransparency = 1
+        label.Text = text
+        label.TextColor3 = Color3.fromRGB(220, 235, 245)
+        label.TextSize = 13
+        label.Font = Enum.Font.SourceSans
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextWrapped = true
+        label.Parent = frame
+        task.wait(duration)
+        sg:Destroy()
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- ARKENSTONE HELPER
+--------------------------------------------------------------------------------
+local function equipArkenstone()
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr:FindFirstChild("Backpack")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not char or not backpack or not hum then return false end
+    for _, item in ipairs(char:GetChildren()) do
+        if item:IsA("Tool") and item.Name:lower():find("arkenstone") then return true end
+    end
+    for _, item in ipairs(backpack:GetChildren()) do
+        if item:IsA("Tool") and item.Name:lower():find("arkenstone") then
+            hum:EquipTool(item)
+            for _ = 1, 30 do
+                task.wait(0.1)
+                if char:FindFirstChild(item.Name) then return true end
+            end
+            return false
+        end
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- HTTP HELPER
+--------------------------------------------------------------------------------
+local function httpGet(url)
+    local body = nil
+    pcall(function()
+        if syn and syn.request then
+            body = syn.request({Url = url, Method = "GET"}).Body
+        elseif request then
+            body = request({Url = url, Method = "GET"}).Body
+        elseif http_request then
+            body = http_request({Url = url, Method = "GET"}).Body
+        elseif game.HttpGetAsync then
+            body = game:HttpGetAsync(url)
+        elseif game.HttpGet then
+            body = game:HttpGet(url)
+        end
+    end)
+    return body
+end
+
+--------------------------------------------------------------------------------
+-- GOD MODE - makes bot invincible during grief operations
+--------------------------------------------------------------------------------
+local GodModeActive = false
+
+local function enableGodMode()
+    if GodModeActive then return end
+    GodModeActive = true
+    local char = Bot_Plr.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum.MaxHealth = math.huge
+        hum.Health = math.huge
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false) end)
+    end
+    -- ForceField blocks all damage
+    if not char:FindFirstChildOfClass("ForceField") then
+        local ff = Instance.new("ForceField")
+        ff.Visible = false
+        ff.Parent = char
+    end
+    -- Reconnect on respawn
+    Bot_Plr.CharacterAdded:Connect(function(newChar)
+        if not GodModeActive then return end
+        task.wait(0.5)
+        local h = newChar:FindFirstChildOfClass("Humanoid")
+        if h then
+            h.MaxHealth = math.huge
+            h.Health = math.huge
+            pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Dead, false) end)
+        end
+        if not newChar:FindFirstChildOfClass("ForceField") then
+            local f = Instance.new("ForceField")
+            f.Visible = false
+            f.Parent = newChar
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- ANTI-GRIEF SUITE (ported from AGARWARE) - shields whoever runs it from TCO grief.
+-- Each anti = enable() that sets up its loop/hooks and returns a disabler.
+--------------------------------------------------------------------------------
+local AntiLighting = game:GetService("Lighting")
+local AntiStarterGui = game:GetService("StarterGui")
+
+local AntiState = {}        -- key -> bool
+local AntiDisablers = {}    -- key -> function
+
+local function myHRP()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function heartbeatWhile(key, fn)
+    local conn = RunService.Heartbeat:Connect(function()
+        if AntiState[key] then pcall(fn) end
+    end)
+    return function() if conn then conn:Disconnect() end end
+end
+
+local AntiImpl = {}
+
+AntiImpl.afk = function()
+    local running = true
+    task.spawn(function()
+        local vu = game:GetService("VirtualUser")
+        while running and AntiState.afk do
+            pcall(function() vu:CaptureController() vu:ClickButton2(Vector2.new()) end)
+            task.wait(60)
+        end
+    end)
+    return function() running = false end
+end
+
+AntiImpl.fling = function()
+    return heartbeatWhile("fling", function()
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                for _, part in ipairs(plr.Character:GetDescendants()) do
+                    if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
+                end
+            end
+        end
+    end)
+end
+
+AntiImpl.knockback = function()
+    return heartbeatWhile("knockback", function()
+        local hrp = myHRP()
+        if hrp then
+            hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+end
+
+AntiImpl.teleport = function()
+    local last
+    return heartbeatWhile("teleport", function()
+        local hrp = myHRP()
+        if not hrp then return end
+        if last and (hrp.Position - last).Magnitude > 15 then hrp.CFrame = CFrame.new(last) end
+        last = hrp.Position
+    end)
+end
+
+AntiImpl.glitch = function()
+    local last
+    return heartbeatWhile("glitch", function()
+        local hrp = myHRP()
+        if not hrp then return end
+        if last and math.abs(hrp.Position.X - 1234567) < 5 then
+            hrp.CFrame = CFrame.new(last)
+        elseif math.abs(hrp.Position.X - 1234567) >= 5 then
+            last = hrp.Position
+        end
+    end)
+end
+
+AntiImpl.vampire = function()
+    return heartbeatWhile("vampire", function()
+        local c = LocalPlayer.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health > 0 then
+            pcall(function() AntiStarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true) end)
+            workspace.CurrentCamera.CameraType = Enum.CameraType.Custom
+            workspace.CurrentCamera.CameraSubject = hum
+        end
+    end)
+end
+
+AntiImpl.visual = function()
+    return heartbeatWhile("visual", function()
+        for _, o in ipairs(AntiLighting:GetChildren()) do
+            if o:IsA("BlurEffect") or o.Name == "Blur" or o.Name == "RGB" then pcall(function() o.Enabled = false end) end
+            if o:IsA("Atmosphere") or o.Name == "Fog" then pcall(function() o.Density = 0 end) end
+        end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local blind = pg and pg:FindFirstChild("Blind")
+        local f = blind and blind:FindFirstChildOfClass("Frame")
+        if f then f.BackgroundTransparency = 1 end
+    end)
+end
+
+AntiImpl.freeze = function()
+    local resetting = false
+    return heartbeatWhile("freeze", function()
+        local char = workspace:FindFirstChild(LocalPlayer.Name)
+        if char and char:FindFirstChild("Hielo") and not resetting then
+            resetting = true
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum then hum.Health = 0 end
+            LocalPlayer.CharacterAdded:Wait()
+            task.wait(0.2)
+            resetting = false
+        end
+    end)
+end
+
+AntiImpl.jail = function()
+    return heartbeatWhile("jail", function()
+        local char = workspace:FindFirstChild(LocalPlayer.Name)
+        local jail = char and char:FindFirstChild("Jail")
+        if jail then
+            for _, p in ipairs(jail:GetChildren()) do
+                if p:IsA("BasePart") and p.Name == "Part" then p.CanCollide = false p.Transparency = 1 end
+            end
+        end
+    end)
+end
+
+AntiImpl.ragdoll = function()
+    local function setStates(on)
+        local c = LocalPlayer.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function()
+            hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, on)
+            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, on)
+        end) end
+    end
+    setStates(false)
+    local disabler = heartbeatWhile("ragdoll", function()
+        local ch = LocalPlayer.Character
+        if not ch then return end
+        for _, p in ipairs(ch:GetDescendants()) do
+            if p:IsA("BallSocketConstraint") or p:IsA("HingeConstraint") then p:Destroy() end
+        end
+    end)
+    return function() disabler() setStates(true) end
+end
+
+AntiImpl.void = function()
+    local saved = workspace.FallenPartsDestroyHeight
+    pcall(function() workspace.FallenPartsDestroyHeight = -50000 end)
+    local safe
+    local disabler = heartbeatWhile("void", function()
+        local hrp = myHRP()
+        if not hrp then return end
+        if hrp.Position.Y < -1000 then
+            hrp.CFrame = CFrame.new(safe or Vector3.new(0, 50, 0))
+            hrp.AssemblyLinearVelocity = Vector3.zero
+        elseif hrp.Position.Y > -400 then
+            safe = hrp.Position
+        end
+    end)
+    return function() disabler() pcall(function() workspace.FallenPartsDestroyHeight = saved end) end
+end
+
+AntiImpl.nan = function()
+    local function onChar(ch)
+        local hrp = ch:WaitForChild("HumanoidRootPart", 5)
+        if not hrp then return end
+        local spawn = workspace:FindFirstChild("Spawn")
+        if spawn and spawn.AssemblyCenterOfMass.Y == -1000000 then
+            hrp.Anchored = true
+            task.wait(0.1)
+            hrp.CFrame = CFrame.new(0, 3, 0)
+            hrp.Anchored = false
+        end
+    end
+    local conn = LocalPlayer.CharacterAdded:Connect(onChar)
+    if LocalPlayer.Character then task.spawn(onChar, LocalPlayer.Character) end
+    return function() if conn then conn:Disconnect() end end
+end
+
+AntiImpl.kick = function()
+    local hmm, gnm, ncc = hookmetamethod, getnamecallmethod, (newcclosure or function(f) return f end)
+    if not (hmm and gnm) then return function() end end
+    local old
+    pcall(function()
+        old = hmm(game, "__namecall", ncc(function(self, ...)
+            if AntiState.kick and self == LocalPlayer and gnm():lower() == "kick" then return end
+            return old(self, ...)
+        end))
+    end)
+    return function() end  -- stays hooked; AntiState.kick gates the block
+end
+
+AntiImpl.enlighten = function()
+    local conns = {}
+    local function watch(tool)
+        if tool:IsA("Tool") and tool.Name:lower():find("enlight") then
+            conns[#conns + 1] = tool.AncestryChanged:Connect(function()
+                if AntiState.enlighten and tool.Parent == workspace then
+                    pcall(function() tool.Parent = LocalPlayer:FindFirstChild("Backpack") end)
+                end
+            end)
+        end
+    end
+    local function setup(container)
+        if not container then return end
+        for _, t in ipairs(container:GetChildren()) do watch(t) end
+        conns[#conns + 1] = container.ChildAdded:Connect(watch)
+    end
+    setup(LocalPlayer:FindFirstChild("Backpack"))
+    setup(LocalPlayer.Character)
+    conns[#conns + 1] = LocalPlayer.CharacterAdded:Connect(setup)
+    return function() for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end end
+end
+
+local ANTI_LIST = {
+    { key = "void", label = "Anti Void" }, { key = "fling", label = "Anti Fling" },
+    { key = "freeze", label = "Anti Freeze" }, { key = "jail", label = "Anti Jail" },
+    { key = "vampire", label = "Anti Vampire" }, { key = "enlighten", label = "Anti Enlighten" },
+    { key = "teleport", label = "Anti Teleport" }, { key = "knockback", label = "Anti Knockback" },
+    { key = "ragdoll", label = "Anti Ragdoll" }, { key = "glitch", label = "Anti Glitch" },
+    { key = "visual", label = "Anti Visual" }, { key = "nan", label = "Anti NaN" },
+    { key = "kick", label = "Anti Kick" }, { key = "afk", label = "Anti AFK" },
+}
+local function setAnti(key, on)
+    on = on and true or false
+    if AntiState[key] == on then return end
+    AntiState[key] = on
+    if on then
+        local ok, disabler = pcall(AntiImpl[key])
+        AntiDisablers[key] = (ok and disabler) or nil
+    else
+        local d = AntiDisablers[key]; AntiDisablers[key] = nil
+        if d then pcall(d) end
+    end
+end
+local function isAnti(key) return AntiState[key] == true end
+
+-- bots: auto-enable every anti so they can't be griefed back
+if not IS_MAIN then
+    task.spawn(function()
+        task.wait(5)
+        for _, a in ipairs(ANTI_LIST) do pcall(setAnti, a.key, true) end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- UTILITY / MOVEMENT SUITE (ported from AGARWARE) - self client features.
+--------------------------------------------------------------------------------
+local UIS = game:GetService("UserInputService")
+local FeatState = {}
+local FeatDisablers = {}
+
+local function featHum()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function featHRP()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+-- tunable values (changed from the UI number boxes)
+local FEAT_WALKSPEED = 60
+local FEAT_JUMPPOWER = 80
+local FEAT_GRAVITY   = 60
+local FEAT_FLYSPEED  = 65
+local DEFAULT_GRAVITY = workspace.Gravity
+
+local FeatImpl = {}
+
+FeatImpl.noclip = function()
+    local conn = RunService.Stepped:Connect(function()
+        if not FeatState.noclip then return end
+        local c = LocalPlayer.Character
+        if c then for _, p in ipairs(c:GetDescendants()) do
+            if p:IsA("BasePart") and p.CanCollide then p.CanCollide = false end
+        end end
+    end)
+    return function() if conn then conn:Disconnect() end end
+end
+
+FeatImpl.infjump = function()
+    local conn = UIS.JumpRequest:Connect(function()
+        if FeatState.infjump then
+            local h = featHum()
+            if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+        end
+    end)
+    return function() if conn then conn:Disconnect() end end
+end
+
+FeatImpl.walkspeed = function()
+    local conn = RunService.Heartbeat:Connect(function()
+        if FeatState.walkspeed then local h = featHum() if h then h.WalkSpeed = FEAT_WALKSPEED end end
+    end)
+    return function() if conn then conn:Disconnect() end local h = featHum() if h then h.WalkSpeed = 16 end end
+end
+
+FeatImpl.jumppower = function()
+    local conn = RunService.Heartbeat:Connect(function()
+        if FeatState.jumppower then
+            local h = featHum()
+            if h then pcall(function() h.UseJumpPower = true end) h.JumpPower = FEAT_JUMPPOWER end
+        end
+    end)
+    return function() if conn then conn:Disconnect() end local h = featHum() if h then h.JumpPower = 50 end end
+end
+
+FeatImpl.gravity = function()
+    pcall(function() workspace.Gravity = FEAT_GRAVITY end)
+    local conn = RunService.Heartbeat:Connect(function()
+        if FeatState.gravity and workspace.Gravity ~= FEAT_GRAVITY then workspace.Gravity = FEAT_GRAVITY end
+    end)
+    return function() if conn then conn:Disconnect() end pcall(function() workspace.Gravity = DEFAULT_GRAVITY end) end
+end
+
+FeatImpl.fly = function()
+    local bv, bg
+    local function setup()
+        local root = featHRP()
+        if not root then return end
+        if bv then bv:Destroy() end
+        if bg then bg:Destroy() end
+        bv = Instance.new("BodyVelocity"); bv.MaxForce = Vector3.new(9e9, 9e9, 9e9); bv.Velocity = Vector3.zero; bv.Parent = root
+        bg = Instance.new("BodyGyro"); bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9); bg.P = 1000; bg.CFrame = root.CFrame; bg.Parent = root
+    end
+    setup()
+    local cam = workspace.CurrentCamera
+    local conn = RunService.RenderStepped:Connect(function()
+        if not FeatState.fly then return end
+        local root = featHRP()
+        if not (root and bv and bv.Parent) then setup() return end
+        local dir, look = Vector3.zero, cam.CFrame
+        if UIS:IsKeyDown(Enum.KeyCode.W) then dir = dir + look.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.S) then dir = dir - look.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.A) then dir = dir - look.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.D) then dir = dir + look.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+        if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then dir = dir - Vector3.new(0, 1, 0) end
+        bv.Velocity = dir * FEAT_FLYSPEED
+        bg.CFrame = look
+    end)
+    local charConn = LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5) setup() end)
+    return function()
+        if conn then conn:Disconnect() end
+        if charConn then charConn:Disconnect() end
+        if bv then bv:Destroy() end
+        if bg then bg:Destroy() end
+    end
+end
+
+FeatImpl.freezeanim = function()
+    local function freeze()
+        local c = LocalPlayer.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local animate = c and c:FindFirstChild("Animate")
+        if animate then animate.Disabled = true end
+        if hum then for _, tr in ipairs(hum:GetPlayingAnimationTracks()) do pcall(function() tr:AdjustSpeed(0) end) end end
+    end
+    freeze()
+    local conn = LocalPlayer.CharacterAdded:Connect(function() task.wait(0.5) if FeatState.freezeanim then freeze() end end)
+    return function()
+        if conn then conn:Disconnect() end
+        local c = LocalPlayer.Character
+        local animate = c and c:FindFirstChild("Animate")
+        if animate then animate.Disabled = false end
+    end
+end
+
+FeatImpl.respawndeath = function()
+    local lastCFrame
+    local pollConn = RunService.Heartbeat:Connect(function()
+        if not FeatState.respawndeath then return end
+        local hrp = featHRP()
+        if hrp then lastCFrame = hrp.CFrame end
+    end)
+    local charConn = LocalPlayer.CharacterAdded:Connect(function(char)
+        if not FeatState.respawndeath or not lastCFrame then return end
+        local hrp = char:WaitForChild("HumanoidRootPart", 5)
+        if hrp then task.wait(0.1) hrp.CFrame = lastCFrame end
+    end)
+    return function() if pollConn then pollConn:Disconnect() end if charConn then charConn:Disconnect() end end
+end
+
+FeatImpl.apickup = function()
+    local t = task.spawn(function()
+        while FeatState.apickup do
+            local c = LocalPlayer.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                for _, obj in ipairs(workspace:GetChildren()) do
+                    if obj:IsA("Tool") and obj:FindFirstChild("Handle") then
+                        pcall(function() hum:EquipTool(obj) end)
+                    end
+                end
+            end
+            task.wait(0.5)
+        end
+    end)
+    return function() if t then pcall(task.cancel, t) end end
+end
+
+FeatImpl.adodeath = function()
+    local function hook(char)
+        local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+        if not hum then return end
+        hum.Died:Connect(function()
+            if not FeatState.adodeath then return end
+            for _, tool in ipairs(char:GetChildren()) do
+                if tool:IsA("Tool") then pcall(function() tool.Parent = workspace end) end
+            end
+            local bp = LocalPlayer:FindFirstChild("Backpack")
+            if bp then for _, tool in ipairs(bp:GetChildren()) do
+                if tool:IsA("Tool") then pcall(function() tool.Parent = workspace end) end
+            end end
+        end)
+    end
+    if LocalPlayer.Character then hook(LocalPlayer.Character) end
+    local conn = LocalPlayer.CharacterAdded:Connect(hook)
+    return function() if conn then conn:Disconnect() end end
+end
+
+FeatImpl.boostfps = function()
+    local L = game:GetService("Lighting")
+    local saved = { gs = L.GlobalShadows, fog = L.FogEnd }
+    pcall(function()
+        L.GlobalShadows = false
+        L.FogEnd = 9e9
+        for _, o in ipairs(game:GetDescendants()) do
+            if o:IsA("ParticleEmitter") or o:IsA("Trail") or o:IsA("Smoke") or o:IsA("Fire") or o:IsA("Sparkles") then
+                o.Enabled = false
+            elseif o:IsA("Explosion") then o.Visible = false end
+        end
+        local terrain = workspace:FindFirstChildOfClass("Terrain")
+        if terrain then terrain.WaterWaveSize = 0 terrain.WaterWaveSpeed = 0 end
+    end)
+    return function() pcall(function() L.GlobalShadows = saved.gs L.FogEnd = saved.fog end) end
+end
+
+local FEAT_LIST = {
+    { key = "fly", label = "Fly (WASD+Space/Shift)" }, { key = "noclip", label = "Noclip" },
+    { key = "infjump", label = "Infinite Jump" }, { key = "walkspeed", label = "Walk Speed" },
+    { key = "jumppower", label = "Jump Power" }, { key = "gravity", label = "Low Gravity" },
+    { key = "freezeanim", label = "Freeze Animation" }, { key = "respawndeath", label = "Respawn at Death Spot" },
+    { key = "apickup", label = "Auto Pickup Tools" }, { key = "adodeath", label = "Drop Items on Death" },
+    { key = "boostfps", label = "Boost FPS" },
+}
+local function setFeat(key, on)
+    on = on and true or false
+    if FeatState[key] == on then return end
+    FeatState[key] = on
+    if on then
+        local ok, d = pcall(FeatImpl[key])
+        FeatDisablers[key] = (ok and d) or nil
+    else
+        local d = FeatDisablers[key]; FeatDisablers[key] = nil
+        if d then pcall(d) end
+    end
+end
+local function isFeat(key) return FeatState[key] == true end
+-- re-apply a numeric value live if its feature is already on
+local function refeat(key) if FeatState[key] then setFeat(key, false) setFeat(key, true) end end
+
+local function disableGodMode()
+    GodModeActive = false
+    local char = Bot_Plr.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum.MaxHealth = 100
+        hum.Health = 100
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true) end)
+    end
+    local ff = char:FindFirstChildOfClass("ForceField")
+    if ff then ff:Destroy() end
+end
+
+--------------------------------------------------------------------------------
+-- PAINT TOOL HELPER - finds and returns the Paint remote
+--------------------------------------------------------------------------------
+local function getPaintRemote()
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr:FindFirstChild("Backpack")
+    if not char then return nil, nil end
+    local paintTool = (backpack and backpack:FindFirstChild("Paint")) or char:FindFirstChild("Paint")
+    if not paintTool then return nil, nil end
+    local paintScript = paintTool:FindFirstChild("Script")
+    local paintEvent = paintScript and paintScript:FindFirstChild("Event")
+    if not paintEvent then return nil, nil end
+    if paintTool.Parent == backpack and Bot_Humanoid then
+        Bot_Humanoid:EquipTool(paintTool)
+        task.wait(0.1)
+    end
+    return paintEvent, paintTool
+end
+
+--------------------------------------------------------------------------------
+-- DELETE TOOL HELPER - finds and returns the Delete remote
+--------------------------------------------------------------------------------
+local function getDeleteRemote()
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr:FindFirstChild("Backpack")
+    if not char then return nil, nil end
+    local deleteTool = (backpack and backpack:FindFirstChild("Delete")) or char:FindFirstChild("Delete")
+    if not deleteTool then return nil, nil end
+    local ds = deleteTool:FindFirstChild("Script")
+    local deleteEvent = ds and ds:FindFirstChild("Event")
+    if not deleteEvent then
+        deleteEvent = deleteTool:FindFirstChildOfClass("RemoteEvent")
+            or deleteTool:FindFirstChild("DeleteEvent")
+    end
+    if not deleteEvent then return nil, nil end
+    if deleteTool.Parent == backpack and Bot_Humanoid then
+        Bot_Humanoid:EquipTool(deleteTool)
+        task.wait(0.1)
+    end
+    return deleteEvent, deleteTool
+end
+
+local BOTH_MODE = "both " .. string.char(240, 159, 164, 157)
+
+local AURA_RANGE = 80      -- client-side pre-filter; server still does its own distance check
+local AURA_TICK = 0.15     -- idle sleep when nothing was in range this pass
+local AURA_REPAINT = 2.5   -- seconds before a brick in range is fired at again (retry window)
+
+-- opts (optional):
+--   range   = max client distance to fire at (default AURA_RANGE). math.huge = no range gate.
+--   repaint = seconds before re-firing a brick (default AURA_REPAINT). 0 = spam every pass.
+--   batch   = bricks to fire per frame before yielding (default 1). Higher = faster/spammier.
+local function paintAura(collectFn, paintEvent, color, material, commandName, deleteEvent, opts)
+    opts = opts or {}
+    local range = opts.range or AURA_RANGE
+    local repaintCd = opts.repaint or AURA_REPAINT
+    local batch = opts.batch or 1
+    local useRange = range < math.huge
+    local lastHit = {}
+    local count = 0
+    while commandName and ActiveCommand == commandName do
+        local myPos
+        if useRange then
+            local hrp = Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then task.wait(0.3) continue end
+            myPos = hrp.Position
+        end
+        local parts = collectFn()
+        if not parts then task.wait(0.3) continue end
+        local now = os.clock()
+        local didAny = false
+        local fired = 0
+        for _, part in ipairs(parts) do
+            if commandName and ActiveCommand ~= commandName then break end
+            if not (part and part.Parent) then continue end
+            if useRange and (part.Position - myPos).Magnitude > range then continue end
+            local hit = lastHit[part]
+            if hit and (now - hit) < repaintCd then continue end
+            -- EXACT signature from the working GrieferHub source: the paint/delete
+            -- remotes take the player's HRP position (server does its own distance
+            -- check), NormalId.Left, mode "both ðŸ¤", and the material NAME string.
+            local hrp = Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart")
+            local firePos = (hrp and hrp.Position) or part.Position
+            if paintEvent then
+                pcall(function()
+                    paintEvent:FireServer(part, Enum.NormalId.Left, firePos, BOTH_MODE, color, material, "")
+                end)
+            end
+            if deleteEvent then
+                pcall(function() deleteEvent:FireServer(part, firePos) end)
+            end
+            if not hit then count = count + 1 end
+            lastHit[part] = os.clock()
+            didAny = true
+            fired = fired + 1
+            if fired % batch == 0 then task.wait() end
+        end
+        if not didAny then
+            task.wait(AURA_TICK)
+        else
+            task.wait()
+        end
+    end
+    return count
+end
+
+--------------------------------------------------------------------------------
+-- BRICK COLLECTOR - gets all bricks, optionally filtering out protected owners
+--------------------------------------------------------------------------------
+
+local function getRegisteredBotNames()
+    local bots = {}
+    if not FILE_API then return bots end
+    pcall(function()
+        if not isfolder(REGISTRY_FOLDER) then return end
+        for _, path in ipairs(listfiles(REGISTRY_FOLDER)) do
+            local name = path:match("([^/\\]+)%.txt$")
+            if name and name ~= "enlighten_request" then
+                local ok, stamp = pcall(readfile, path)
+                local ts = ok and tonumber(stamp) or nil
+                if ts and (os.time() - ts) <= HEARTBEAT_TIMEOUT then
+                    bots[name:lower()] = true
+                end
+            end
+        end
+    end)
+    return bots
+end
+
+local function getProtectedOwners()
+    local protected = {}
+    protected[MAIN_ACCOUNT:lower()] = true
+    local botSet = getRegisteredBotNames()
+    for name in pairs(botSet) do
+        protected[name] = true
+    end
+    return protected
+end
+
+-- does this brick belong to `player`? Robust: TCO may nest bricks under a folder
+-- named by Name, DisplayName or UserId, or tag the owner via attribute/value child.
+local function brickBelongsTo(obj, player, bricksFolder)
+    local nameL = player.Name:lower()
+    local dispL = player.DisplayName and player.DisplayName:lower() or nameL
+    local uid = tostring(player.UserId)
+    local ownKeys = { "Owner", "owner", "Player", "player", "OwnerName", "ownername", "UserId", "userid", "Creator", "creator" }
+    local function valHits(v)
+        if v == nil then return false end
+        local vs = tostring(v):lower()
+        return vs == nameL or vs == dispL or vs == uid
+    end
+    local node = obj
+    local depth = 0
+    while node and node ~= bricksFolder and node ~= workspace and depth < 8 do
+        local n = node.Name:lower()
+        if n == nameL or n == dispL or n == uid then return true end
+        for _, k in ipairs(ownKeys) do
+            local ok, v = pcall(function() return node:GetAttribute(k) end)
+            if ok and valHits(v) then return true end
+        end
+        for _, child in ipairs(node:GetChildren()) do
+            if child:IsA("ObjectValue") then
+                if child.Value and valHits(child.Value.Name) then return true end
+            elseif child:IsA("StringValue") or child:IsA("IntValue") or child:IsA("NumberValue") then
+                if valHits(child.Value) then return true end
+            end
+        end
+        node = node.Parent
+        depth = depth + 1
+    end
+    return false
+end
+
+local function collectBricks(filterPlayer, skipProtected)
+    local bricksFolder = workspace:FindFirstChild("Bricks")
+    if not bricksFolder then return nil end
+    local protected = skipProtected and getProtectedOwners() or {}
+    local parts = {}
+    if filterPlayer then
+        for _, obj in ipairs(bricksFolder:GetDescendants()) do
+            if obj:IsA("BasePart") and brickBelongsTo(obj, filterPlayer, bricksFolder) then
+                table.insert(parts, obj)
+            end
+        end
+    else
+        for _, obj in ipairs(bricksFolder:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                local ownerName = obj.Parent and obj.Parent.Name:lower() or ""
+                if not protected[ownerName] then
+                    table.insert(parts, obj)
+                end
+            end
+        end
+    end
+    return parts
+end
+
+--------------------------------------------------------------------------------
+-- MEMORY/CPU SAVING - BOTS ONLY
+--------------------------------------------------------------------------------
+if not IS_MAIN then
+    pcall(function() if setfpscap then setfpscap(5) end end)
+    pcall(function()
+        local US = UserSettings():GetService("UserGameSettings")
+        US.MasterVolume = 0
+        US.GraphicsQualityLevel = 1
+    end)
+    pcall(function()
+        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+    end)
+    pcall(function() game:GetService("VRService").VREnabled = false end)
+    pcall(function()
+        local L = game:GetService("Lighting")
+        L.GlobalShadows = false
+        L.FogEnd = 9e9
+        L.Brightness = 1
+    end)
+    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+
+    task.spawn(function()
+        local char = Bot_Plr.Character or Bot_Plr.CharacterAdded:Wait()
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")
+                or obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("Sparkles")
+                or obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
+                pcall(function() obj:Destroy() end)
+            end
+        end
+        local animate = char:FindFirstChild("Animate")
+        if animate then animate:Destroy() end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then for _, t in ipairs(hum:GetPlayingAnimationTracks()) do t:Stop(0) end end
+    end)
+
+end
+
+--------------------------------------------------------------------------------
+-- ANTI-AFK
+--------------------------------------------------------------------------------
+task.spawn(function()
+    local vu = game:GetService("VirtualUser")
+    LocalPlayer.Idled:Connect(function()
+        vu:CaptureController()
+        vu:ClickButton2(Vector2.new())
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- AUTO-DONATE (bots only)
+--------------------------------------------------------------------------------
+local AutoDonateEnabled = false
+
+if not IS_MAIN then
+    task.spawn(function()
+        task.wait(15)
+        local formatted = MAIN_ACCOUNT:gsub("_", ".")
+        while ALIVE do
+            task.wait(60)
+            if AutoDonateEnabled then
+                pcall(function()
+                    local ls = LocalPlayer:FindFirstChild("leaderstats")
+                    if not ls then return end
+                    local timeStat = ls:FindFirstChild("Time")
+                    if not timeStat then return end
+                    local timeVal = tonumber(timeStat.Value) or 0
+                    if timeVal > 0 then
+                        TextChatService.TextChannels.RBXGeneral:SendAsync(
+                            ";donate " .. formatted .. " " .. tostring(timeVal))
+                    end
+                end)
+            end
+            task.wait(5)
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- BOT HEARTBEAT (bots only)
+--------------------------------------------------------------------------------
+if not IS_MAIN and FILE_API then
+    pcall(function()
+        if not isfolder(REGISTRY_FOLDER) then makefolder(REGISTRY_FOLDER) end
+    end)
+    task.spawn(function()
+        local path = REGISTRY_FOLDER .. "/" .. LocalPlayer.Name .. ".txt"
+        while ALIVE do
+            pcall(function() writefile(path, tostring(os.time())) end)
+            local t = os.clock()
+            while os.clock() - t < 5 and ALIVE do task.wait(1) end
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- COMMANDS
+--------------------------------------------------------------------------------
+local ActiveCommand = nil
+local Commands = {}
+local OrbitConnection, AttachConnection, FlingConnection, SpinConnection = nil, nil, nil, nil
+local MimicConnection, MimicTarget = nil, nil
+local DropOnDeathConnection = nil
+local IsDropOnDeathEnabled = false
+
+--------------------------------------------------------------------------------
+-- TOOL HELPERS
+--------------------------------------------------------------------------------
+local function dropToolInstance(tool)
+    local char = Bot_Plr.Character
+    if not tool or not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if tool:IsA("Tool") then
+        local handle = tool:FindFirstChild("Handle")
+        if handle and hrp then handle.CFrame = hrp.CFrame * CFrame.new(0, 0, -2) end
+        tool.Parent = workspace
+    end
+end
+
+--------------------------------------------------------------------------------
+-- BOT HELPERS
+--------------------------------------------------------------------------------
+local function getBotsInServer()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower() ~= MAIN_ACCOUNT:lower() then
+            table.insert(names, p.Name)
+        end
+    end
+    return names
+end
+
+local function getNonBotNames()
+    local botSet = getRegisteredBotNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local lower = p.Name:lower()
+        if lower ~= MAIN_ACCOUNT:lower() and not botSet[lower] then
+            table.insert(names, p.Name:gsub("_", "."))
+        end
+    end
+    return names
+end
+
+local function getBotNamesInServer()
+    local botSet = getRegisteredBotNames()
+    local names = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if botSet[p.Name:lower()] then
+            table.insert(names, p.Name:gsub("_", "."))
+        end
+    end
+    return names
+end
+
+local function targetNonBots(cmd, valuePrefix)
+    local targets = getNonBotNames()
+    if #targets == 0 then
+        toast("No non-bot targets", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    local targetStr = table.concat(targets, " ")
+    if valuePrefix then
+        queueChat(";" .. cmd .. " " .. valuePrefix .. " " .. targetStr)
+    else
+        queueChat(";" .. cmd .. " " .. targetStr)
+    end
+end
+
+local function targetBots(cmd)
+    local bots = getBotNamesInServer()
+    if #bots == 0 then
+        toast("No bots in server", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    queueChat(";" .. cmd .. " " .. table.concat(bots, " "))
+end
+
+--------------------------------------------------------------------------------
+-- ENLIGHTEN FARM STATE
+--------------------------------------------------------------------------------
+local EnlightenFarmActive = false
+local EnlightenPlatform = nil
+local EnlightenWalls = {}
+local SKY_HEIGHT = 10000
+
+local function cleanupEnlightenFarm()
+    EnlightenFarmActive = false
+    if EnlightenPlatform then
+        pcall(function() EnlightenPlatform:Destroy() end)
+        EnlightenPlatform = nil
+    end
+    for _, wall in ipairs(EnlightenWalls) do
+        pcall(function() wall:Destroy() end)
+    end
+    EnlightenWalls = {}
+    if FILE_API then
+        pcall(function()
+            local ok = pcall(readfile, REGISTRY_FOLDER .. "/enlighten_request.txt")
+            if ok then pcall(delfile, REGISTRY_FOLDER .. "/enlighten_request.txt") end
+        end)
+    end
+end
+
+--------------------------------------------------------------------------------
+-- FIND SERVER - hop until the strongest player (the de-facto admin) has low time
+--------------------------------------------------------------------------------
+-- root-level file (no subfolder) so writefile never fails on a missing dir
+local FIND_FLAG = "kokichi_findserver.txt"
+local VISITED_FILE = "kokichi_visited_servers.txt"  -- job ids we've already hopped through
+
+-- visited-server helpers (persist across hops so we never revisit the same server)
+local function readVisited()
+    local set = {}
+    if not FILE_API then return set end
+    local ok, body = pcall(readfile, VISITED_FILE)
+    if ok and body then
+        for line in tostring(body):gmatch("[^\r\n]+") do
+            if #line > 0 then set[line] = true end
+        end
+    end
+    return set
+end
+local function addVisited(jobId)
+    if not FILE_API or not jobId or jobId == "" then return end
+    local set = readVisited()
+    if set[jobId] then return end
+    if appendfile then
+        pcall(function() appendfile(VISITED_FILE, jobId .. "\n") end)
+    else
+        set[jobId] = true
+        local lines = {}
+        for id in pairs(set) do table.insert(lines, id) end
+        pcall(function() writefile(VISITED_FILE, table.concat(lines, "\n") .. "\n") end)
+    end
+end
+local function clearVisited()
+    if FILE_API then pcall(function() delfile(VISITED_FILE) end) end
+end
+
+-- highest leaderstats.Time among real players (ignores us + our registered bots)
+-- returns: topTime, topName, otherCount, readCount
+--   otherCount = real players present that aren't us/our bots
+--   readCount  = how many of those actually had a leaderstats.Time we could read
+local function getServerTopTime()
+    local top, topName = 0, nil
+    local otherCount, readCount = 0, 0
+    local bots = getRegisteredBotNames()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local low = plr.Name:lower()
+        local mine = (plr == LocalPlayer) or (low == MAIN_ACCOUNT:lower()) or bots[low]
+        if not mine then
+            otherCount = otherCount + 1
+            local ls = plr:FindFirstChild("leaderstats")
+            local t = ls and ls:FindFirstChild("Time")
+            if t then
+                readCount = readCount + 1
+                local v = tonumber(t.Value) or 0
+                if v > top then top, topName = v, plr.Name end
+            end
+        end
+    end
+    return top, topName, otherCount, readCount
+end
+
+--------------------------------------------------------------------------------
+-- SERVERHOP - teleport to a different public server of this place
+--------------------------------------------------------------------------------
+Commands["serverhop"] = function(sender, args)
+    local TeleportService = game:GetService("TeleportService")
+    local HttpService = game:GetService("HttpService")
+    local placeId = game.PlaceId
+    local jobId = game.JobId
+    toast("Server hopping...", Color3.fromRGB(100, 200, 255))
+
+    -- remember the server we're leaving so we never bounce back into it
+    addVisited(jobId)
+    local visited = readVisited()
+
+    task.spawn(function()
+        local fresh, all = {}, {}  -- fresh = unvisited; all = every joinable server (fallback)
+        local cursor = ""
+        for _ = 1, 12 do
+            local url = "https://games.roblox.com/v1/games/" .. placeId
+                .. "/servers/Public?sortOrder=Asc&limit=100"
+            if cursor ~= "" then url = url .. "&cursor=" .. cursor end
+            local body = httpGet(url)
+            if not body then break end
+            local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+            if not ok or not data or not data.data then break end
+            for _, s in ipairs(data.data) do
+                if s.playing and s.maxPlayers and s.playing < s.maxPlayers and s.id ~= jobId then
+                    table.insert(all, s.id)
+                    if not visited[s.id] then table.insert(fresh, s.id) end
+                end
+            end
+            if #fresh >= 20 then break end
+            cursor = data.nextPageCursor or ""
+            if cursor == "" then break end
+        end
+
+        local pool = fresh
+        if #pool == 0 and #all > 0 then
+            -- we've already visited every listed server: reset history so we cycle
+            -- instead of blind-rejoining (which can dump us right back where we were)
+            clearVisited()
+            pool = all
+            toast("Visited all listed servers - cycling", Color3.fromRGB(255, 180, 80))
+        end
+
+        if #pool > 0 then
+            local target = pool[math.random(1, #pool)]
+            addVisited(target)  -- don't pick it again even if we bounce
+            local ok = pcall(function()
+                TeleportService:TeleportToPlaceInstance(placeId, target, Bot_Plr)
+            end)
+            if not ok then pcall(function() TeleportService:Teleport(placeId, Bot_Plr) end) end
+        else
+            -- API returned nothing joinable - plain rejoin as a last resort
+            toast("No servers returned - rejoining", Color3.fromRGB(255, 180, 80))
+            pcall(function() TeleportService:Teleport(placeId, Bot_Plr) end)
+        end
+    end)
+end
+Commands["shop"] = Commands["serverhop"]
+Commands["hop"] = Commands["serverhop"]
+
+-- interactive "server found" screen: shows the top admin's Time; the whole card
+-- is a button -> LEFT-click hops to the next server, RIGHT-click stays here.
+local function showFindPopup(topName, topTime, otherCount, onHop, onStay)
+    local parent = getUIParent()
+    local old = parent:FindFirstChild("KokiFindPopup")
+    if old then old:Destroy() end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "KokiFindPopup"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 9999
+    sg.Parent = parent
+
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(0, 340, 0, 190)
+    card.Position = UDim2.new(0.5, -170, 0.5, -95)
+    card.BackgroundColor3 = Color3.fromRGB(22, 12, 38)
+    card.AutoButtonColor = false
+    card.Text = ""
+    card.BorderSizePixel = 0
+    card.Parent = sg
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 14)
+    local st = Instance.new("UIStroke", card)
+    st.Color = Color3.fromRGB(170, 60, 240); st.Thickness = 2; st.Transparency = 0.1
+
+    local function lbl(txt, y, h, size, color, font)
+        local l = Instance.new("TextLabel")
+        l.BackgroundTransparency = 1
+        l.Size = UDim2.new(1, -20, 0, h); l.Position = UDim2.new(0, 10, 0, y)
+        l.Text = txt; l.TextColor3 = color; l.TextSize = size; l.Font = font
+        l.Parent = card
+        return l
+    end
+    lbl("SERVER FOUND", 10, 34, 20, Color3.fromRGB(255, 50, 150), Enum.Font.GothamBold)
+    lbl("Top admin: " .. (topName or "?"), 48, 26, 15, Color3.fromRGB(230, 220, 240), Enum.Font.GothamMedium)
+    lbl(tostring(topTime) .. " time", 74, 40, 30, Color3.fromRGB(0, 255, 120), Enum.Font.GothamBold)
+    lbl(otherCount .. " real player(s) here", 118, 20, 12, Color3.fromRGB(150, 130, 175), Enum.Font.Gotham)
+    local hint = lbl("LEFT-CLICK = HOP        RIGHT-CLICK = STAY", 0, 34, 13, Color3.fromRGB(180, 160, 210), Enum.Font.GothamBold)
+    hint.Position = UDim2.new(0, 10, 1, -40)
+
+    local done = false
+    card.MouseButton1Click:Connect(function()
+        if done then return end
+        done = true; sg:Destroy()
+        if onHop then onHop() end
+    end)
+    card.MouseButton2Click:Connect(function()
+        if done then return end
+        done = true; sg:Destroy()
+        if onStay then onStay() end
+    end)
+end
+
+-- Hops between servers; on each one it reads the top admin's Time and shows the
+-- interactive screen above (LEFT = hop, RIGHT = stay). Persists a flag so it
+-- resumes after each hop when the script re-runs on join (autoexec). Call again to cancel.
+Commands["findserver"] = function(sender, args)
+    local threshold = tonumber(args[1]) or 5000
+    local isResume = (args[2] == "resume")
+
+    if ActiveCommand == "findserver" then
+        ActiveCommand = nil
+        if FILE_API then pcall(delfile, FIND_FLAG) end
+        clearVisited()
+        toast("Find Server: OFF", Color3.fromRGB(100, 200, 255))
+        return
+    end
+
+    -- fresh manual start wipes the visited history so we scan from scratch
+    if not isResume then clearVisited() end
+
+    ActiveCommand = "findserver"
+    if FILE_API then
+        local ok = pcall(writefile, FIND_FLAG, tostring(threshold))
+        if ok then
+            toast("Finding server (admin < " .. threshold .. " time)...", Color3.fromRGB(100, 200, 255))
+        else
+            toast("WARNING: flag save failed - won't chain across hops!", Color3.fromRGB(255, 80, 80), 8)
+        end
+    else
+        toast("No file API - single hop only", Color3.fromRGB(255, 180, 80))
+    end
+
+    task.spawn(function()
+        -- Wait until we've actually read at least one other player's Time, so a
+        -- fresh server (leaderstats not replicated yet) doesn't read as "top = 0"
+        -- and false-trigger FOUND. Give it up to 12s.
+        local t0 = os.clock()
+        while ActiveCommand == "findserver" and (os.clock() - t0) < 12 do
+            local _, _, otherCount, readCount = getServerTopTime()
+            if otherCount > 0 and readCount >= otherCount then break end  -- everyone's stats are in
+            task.wait(0.5)
+        end
+        if ActiveCommand ~= "findserver" then return end
+
+        local top, topName, otherCount, readCount = getServerTopTime()
+
+        if otherCount == 0 then
+            -- empty server, nobody to grief: no decision to make, keep hopping
+            toast("Empty server - hopping", Color3.fromRGB(255, 180, 80))
+            task.wait(1)
+            Commands["serverhop"](LocalPlayer, {})
+            return
+        end
+        if readCount == 0 then
+            -- players here but no Time readable (stats never loaded) - don't trust it, hop
+            toast("Stats didn't load - hopping", Color3.fromRGB(255, 180, 80))
+            task.wait(1)
+            Commands["serverhop"](LocalPlayer, {})
+            return
+        end
+
+        -- interactive: show the admin's Time and let the user decide.
+        showFindPopup(topName, top, otherCount,
+            function()  -- LEFT-click: hop onward (flag stays set -> popup shows again next server)
+                Commands["serverhop"](LocalPlayer, {})
+            end,
+            function()  -- RIGHT-click: stay in this server, stop finding
+                ActiveCommand = nil
+                if FILE_API then pcall(delfile, FIND_FLAG) end
+                clearVisited()
+                toast("Staying here. Admin: " .. (topName or "?") .. " @ " .. top .. " time",
+                    Color3.fromRGB(0, 255, 100), 10)
+            end)
+    end)
+end
+Commands["find"] = Commands["findserver"]
+
+--------------------------------------------------------------------------------
+-- STOP - master kill switch
+--------------------------------------------------------------------------------
+Commands["stop"] = function(sender, args)
+    ActiveCommand = nil
+    clearQueue()
+    cleanupEnlightenFarm()
+    if OrbitConnection then OrbitConnection:Disconnect() OrbitConnection = nil end
+    if AttachConnection then AttachConnection:Disconnect() AttachConnection = nil end
+    if FlingConnection then FlingConnection:Disconnect() FlingConnection = nil end
+    if SpinConnection then SpinConnection:Disconnect() SpinConnection = nil end
+    if MimicConnection then MimicConnection:Disconnect() MimicConnection = nil end
+    if Bot_Humanoid and Bot_Hrp then
+        Bot_Humanoid:MoveTo(Bot_Hrp.Position)
+        Bot_Humanoid.Jump = true
+    end
+    local char = Bot_Plr.Character
+    if char then
+        for _, part in ipairs(char:GetChildren()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = true
+                part.AssemblyLinearVelocity = Vector3.zero
+                part.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+    end
+end
+
+Commands["cmds"] = function(sender, args)
+    if IS_MAIN and _G.__RIMURU_CMDS_PANEL then
+        _G.__RIMURU_CMDS_PANEL.Visible = not _G.__RIMURU_CMDS_PANEL.Visible
+        return
+    end
+    local list = {}
+    for cmd in pairs(Commands) do table.insert(list, PREFIX .. cmd) end
+    table.sort(list)
+    local full = "Commands: " .. table.concat(list, ", ")
+    if #full <= 200 then
+        sendChatMessage(full)
+    else
+        local chunk = "Commands: "
+        for _, cmdStr in ipairs(list) do
+            if #(chunk .. cmdStr .. ", ") > 190 then
+                sendChatMessage(chunk:sub(1, -3))
+                task.wait(0.2)
+                chunk = cmdStr .. ", "
+            else
+                chunk = chunk .. cmdStr .. ", "
+            end
+        end
+        if #chunk > 2 then sendChatMessage(chunk:sub(1, -3)) end
+    end
+end
+Commands["help"] = Commands["cmds"]
+
+Commands["owner"] = function(sender, args)
+    local sub = args[1] and args[1]:lower()
+    if not sub then
+        sendChatMessage("Owners: " .. table.concat(OwnerUsernames, ", "))
+        return
+    end
+    if sub == "add" then
+        if not args[2] then return end
+        local p = getPlayerByPrefix(args[2])
+        local name = p and p.Name or args[2]
+        for _, n in ipairs(OwnerUsernames) do
+            if n:lower() == name:lower() then return sendChatMessage(name .. " already owner.") end
+        end
+        table.insert(OwnerUsernames, name)
+        sendChatMessage("Added " .. name)
+    elseif sub == "remove" or sub == "rem" then
+        if not args[2] then return end
+        local p = getPlayerByPrefix(args[2])
+        local name = p and p.Name or args[2]
+        for i, n in ipairs(OwnerUsernames) do
+            if n:lower() == name:lower() then
+                table.remove(OwnerUsernames, i)
+                return sendChatMessage("Removed " .. name)
+            end
+        end
+    end
+end
+Commands["owners"] = Commands["owner"]
+
+Commands["reset"] = function(sender, args)
+    if Bot_Humanoid then Bot_Humanoid.Health = 0 end
+end
+
+Commands["summon"] = function(sender, args)
+    local ownerChar = sender.Character
+    if ownerChar and ownerChar:FindFirstChild("HumanoidRootPart") and Bot_Hrp then
+        Bot_Hrp.CFrame = ownerChar.HumanoidRootPart.CFrame * CFrame.new(3, 0, 0)
+    end
+end
+
+Commands["follow"] = function(sender, args)
+    ActiveCommand = "follow"
+    local targetHrp = nil
+    if #args > 0 then
+        local tp = getPlayerByPrefix(args[1])
+        if tp and tp.Character then targetHrp = tp.Character:FindFirstChild("HumanoidRootPart") end
+    else
+        if sender.Character then targetHrp = sender.Character:FindFirstChild("HumanoidRootPart") end
+    end
+    if targetHrp and Bot_Humanoid then
+        task.spawn(function()
+            while ActiveCommand == "follow" and targetHrp and targetHrp.Parent do
+                Bot_Humanoid:MoveTo(targetHrp.Position)
+                task.wait(0.1)
+            end
+        end)
+    end
+end
+
+Commands["jump"] = function(sender, args)
+    if Bot_Humanoid then Bot_Humanoid.Jump = true end
+end
+
+Commands["sit"] = function(sender, args)
+    if Bot_Humanoid then Bot_Humanoid.Sit = true end
+end
+
+Commands["w"] = function(sender, args)
+    if Bot_Hrp and Bot_Humanoid and args[1] then
+        local dist = tonumber(args[1]) or 10
+        Bot_Humanoid:MoveTo(Bot_Hrp.Position + (Bot_Hrp.CFrame.LookVector * dist))
+    end
+end
+
+Commands["dance"] = function(sender, args)
+    if args[1] == "2" then sendChatMessage("/e dance2")
+    elseif args[1] == "3" then sendChatMessage("/e dance3")
+    else sendChatMessage("/e dance") end
+end
+
+Commands["orbit"] = function(sender, args)
+    if OrbitConnection then OrbitConnection:Disconnect() OrbitConnection = nil end
+    local targetPlayer = #args > 0 and getPlayerByPrefix(args[1]) or sender
+    if not targetPlayer or not targetPlayer.Character then return end
+    local targetHrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not targetHrp or not Bot_Hrp then return end
+    local radius = tonumber(args[2]) or 8
+    local speed = tonumber(args[3]) or 3
+    local angle = 0
+    ActiveCommand = "orbit"
+    OrbitConnection = RunService.RenderStepped:Connect(function(dt)
+        if ActiveCommand ~= "orbit" or not targetHrp or not targetHrp.Parent or not Bot_Hrp then
+            if OrbitConnection then OrbitConnection:Disconnect() OrbitConnection = nil end
+            return
+        end
+        angle = angle + (speed * dt)
+        local newPos = targetHrp.Position + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
+        Bot_Hrp.CFrame = CFrame.lookAt(newPos, targetHrp.Position)
+    end)
+end
+
+Commands["spin"] = function(sender, args)
+    if SpinConnection then SpinConnection:Disconnect() SpinConnection = nil end
+    local spinSpeed = tonumber(args[1]) or 10
+    ActiveCommand = "spin"
+    SpinConnection = RunService.RenderStepped:Connect(function(dt)
+        if ActiveCommand ~= "spin" or not Bot_Hrp or not Bot_Hrp.Parent then
+            if SpinConnection then SpinConnection:Disconnect() SpinConnection = nil end
+            return
+        end
+        Bot_Hrp.CFrame = Bot_Hrp.CFrame * CFrame.Angles(0, math.rad(spinSpeed * 100 * dt), 0)
+    end)
+end
+
+Commands["to"] = function(sender, args)
+    if not args[1] then return end
+    local tp = getPlayerByPrefix(args[1])
+    if tp and tp.Character and tp.Character:FindFirstChild("HumanoidRootPart") and Bot_Hrp then
+        Bot_Hrp.CFrame = tp.Character.HumanoidRootPart.CFrame
+    end
+end
+
+Commands["b"] = function(sender, args)
+    if AttachConnection then AttachConnection:Disconnect() AttachConnection = nil end
+    local targetPlayer = #args > 0 and getPlayerByPrefix(args[1]) or sender
+    if not targetPlayer or not targetPlayer.Character then return end
+    local targetHrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not targetHrp or not Bot_Hrp then return end
+    ActiveCommand = "b"
+    AttachConnection = RunService.RenderStepped:Connect(function()
+        if ActiveCommand ~= "b" or not targetHrp or not targetHrp.Parent or not Bot_Hrp then
+            if AttachConnection then AttachConnection:Disconnect() AttachConnection = nil end
+            return
+        end
+        Bot_Hrp.CFrame = targetHrp.CFrame * CFrame.new(0, 0, 0.5)
+    end)
+end
+
+Commands["unb"] = function(sender, args)
+    ActiveCommand = nil
+    if AttachConnection then AttachConnection:Disconnect() AttachConnection = nil end
+end
+
+Commands["fling"] = function(sender, args)
+    if FlingConnection then FlingConnection:Disconnect() FlingConnection = nil end
+    local targetPlayer = #args > 0 and getPlayerByPrefix(args[1]) or sender
+    if not targetPlayer or not targetPlayer.Character then return end
+    local targetHrp = targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not targetHrp or not Bot_Hrp then return end
+    ActiveCommand = "fling"
+    local myChar = Bot_Plr.Character
+    if myChar then
+        for _, part in ipairs(myChar:GetChildren()) do
+            if part:IsA("BasePart") then part.CanCollide = (part.Name == "HumanoidRootPart") end
+        end
+    end
+    FlingConnection = RunService.Heartbeat:Connect(function()
+        if ActiveCommand ~= "fling" or not targetHrp or not targetHrp.Parent or not Bot_Hrp or not Bot_Hrp.Parent then
+            if FlingConnection then FlingConnection:Disconnect() FlingConnection = nil end
+            if Bot_Plr.Character then
+                for _, part in ipairs(Bot_Plr.Character:GetChildren()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = true
+                        part.AssemblyLinearVelocity = Vector3.zero
+                        part.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
+            end
+            return
+        end
+        Bot_Hrp.AssemblyLinearVelocity = Vector3.new(9999999, 9999999, 9999999)
+        Bot_Hrp.AssemblyAngularVelocity = Vector3.new(9999999, 9999999, 9999999)
+        Bot_Hrp.CFrame = targetHrp.CFrame
+    end)
+end
+
+Commands["unfling"] = function(sender, args)
+    ActiveCommand = nil
+    if FlingConnection then FlingConnection:Disconnect() FlingConnection = nil end
+    local char = Bot_Plr.Character
+    if char then
+        for _, part in ipairs(char:GetChildren()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = true
+                part.AssemblyLinearVelocity = Vector3.zero
+                part.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+    end
+end
+
+Commands["say"] = function(sender, args)
+    if #args == 0 then return end
+    sendChatBypass(table.concat(args, " "))
+end
+
+Commands["mimic"] = function(sender, args)
+    if MimicConnection then MimicConnection:Disconnect() MimicConnection = nil end
+    if not args[1] then return end
+    local targetPlayer = getPlayerByPrefix(args[1])
+    if not targetPlayer then return end
+    ActiveCommand = "mimic"
+    MimicTarget = targetPlayer
+    MimicConnection = targetPlayer.Chatted:Connect(function(message)
+        if ActiveCommand ~= "mimic" then
+            if MimicConnection then MimicConnection:Disconnect() MimicConnection = nil end
+            return
+        end
+        if message:sub(1, #PREFIX) == PREFIX then return end
+        sendChatMessage(message)
+    end)
+end
+
+Commands["unmimic"] = function(sender, args)
+    ActiveCommand = nil
+    MimicTarget = nil
+    if MimicConnection then MimicConnection:Disconnect() MimicConnection = nil end
+end
+
+Commands["equip"] = function(sender, args)
+    if #args == 0 or not Bot_Humanoid then return end
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr.Backpack
+    if not char or not backpack then return end
+    local toolSearch = table.concat(args, " "):lower()
+    local found = nil
+    for _, item in ipairs(backpack:GetChildren()) do
+        if item:IsA("Tool") and item.Name:lower():find(toolSearch) then found = item break end
+    end
+    if not found then
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") and item.Name:lower():find(toolSearch) then found = item break end
+        end
+    end
+    if found then Bot_Humanoid:EquipTool(found) end
+end
+
+Commands["unequip"] = function(sender, args)
+    if Bot_Humanoid then Bot_Humanoid:UnequipTools() end
+end
+
+Commands["drop"] = function(sender, args)
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr.Backpack
+    if not char or not backpack then return end
+    if #args == 0 then
+        local eq = char:FindFirstChildOfClass("Tool")
+        if eq then dropToolInstance(eq) end
+        return
+    end
+    local toolSearch = table.concat(args, " "):lower()
+    local found = nil
+    for _, item in ipairs(backpack:GetChildren()) do
+        if item:IsA("Tool") and item.Name:lower():find(toolSearch) then found = item break end
+    end
+    if not found then
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") and item.Name:lower():find(toolSearch) then found = item break end
+        end
+    end
+    if found then dropToolInstance(found) end
+end
+
+Commands["dropall"] = function(sender, args)
+    local char = Bot_Plr.Character
+    local backpack = Bot_Plr.Backpack
+    if not char or not backpack then return end
+    for _, item in ipairs(char:GetChildren()) do
+        if item:IsA("Tool") then dropToolInstance(item) end
+    end
+    for _, item in ipairs(backpack:GetChildren()) do
+        if item:IsA("Tool") then dropToolInstance(item) end
+    end
+end
+
+Commands["dropondeath"] = function(sender, args)
+    IsDropOnDeathEnabled = not IsDropOnDeathEnabled
+    if DropOnDeathConnection then DropOnDeathConnection:Disconnect() DropOnDeathConnection = nil end
+    if IsDropOnDeathEnabled and Bot_Humanoid then
+        DropOnDeathConnection = Bot_Humanoid.Died:Connect(function()
+            Commands["dropall"](sender, {})
+        end)
+        toast("Drop-On-Death: ON", Color3.fromRGB(126, 200, 227))
+    else
+        toast("Drop-On-Death: OFF", Color3.fromRGB(126, 200, 227))
+    end
+end
+
+Commands["god"] = function(sender, args)
+    if GodModeActive then
+        disableGodMode()
+        toast("God Mode: OFF", Color3.fromRGB(255, 215, 0))
+    else
+        enableGodMode()
+        toast("God Mode: ON", Color3.fromRGB(255, 215, 0))
+    end
+end
+
+--------------------------------------------------------------------------------
+-- GRAB ITEMS - pull dropped tools from anywhere to your character instantly
+--------------------------------------------------------------------------------
+local GrabAuraActive = false
+
+Commands["grabitems"] = function(sender, args)
+    GrabAuraActive = not GrabAuraActive
+    if not GrabAuraActive then
+        toast("Item Grab: OFF", KOKI_ACCENT or Color3.fromRGB(170, 60, 240))
+        return
+    end
+    toast("Item Grab: ON - pulling nearby items", KOKI_ACCENT or Color3.fromRGB(170, 60, 240))
+    task.spawn(function()
+        while GrabAuraActive and ALIVE do
+            local char = Bot_Plr.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                for _, obj in ipairs(workspace:GetChildren()) do
+                    if not GrabAuraActive then break end
+                    if obj:IsA("Tool") and obj.Parent == workspace then
+                        local handle = obj:FindFirstChild("Handle")
+                        if handle then
+                            handle.CFrame = hrp.CFrame * CFrame.new(0, 0, -1)
+                        end
+                        if Bot_Humanoid then
+                            pcall(function() Bot_Humanoid:EquipTool(obj) end)
+                            task.wait()
+                            pcall(function()
+                                obj.Parent = Bot_Plr.Backpack
+                            end)
+                        end
+                    end
+                end
+            end
+            task.wait(0.2)
+        end
+    end)
+end
+
+Commands["stopgrab"] = function(sender, args)
+    GrabAuraActive = false
+    toast("Item Grab: OFF", KOKI_ACCENT or Color3.fromRGB(170, 60, 240))
+end
+
+--------------------------------------------------------------------------------
+-- GRIEF - delete bricks via Delete tool remote
+--------------------------------------------------------------------------------
+Commands["clearbricks"] = function(sender, args)
+    enableGodMode()
+    local parts = collectBricks(nil, true)
+    if not parts then
+        toast("No Bricks folder found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    if #parts == 0 then
+        toast("No bricks found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    local deleteEvent = getDeleteRemote()
+    if not deleteEvent then
+        toast("No Delete tool - use ;dtool or ;bkit first", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    ActiveCommand = "clearbricks"
+    toast("DELETE AURA ON - walk near bricks", Color3.fromRGB(126, 200, 227))
+    task.spawn(function()
+        local collectFn = function() return collectBricks(nil, true) end
+        local count = paintAura(collectFn, nil, nil, nil, "clearbricks", deleteEvent)
+        toast("Delete stopped - " .. count .. " bricks", Color3.fromRGB(126, 200, 227))
+    end)
+end
+Commands["grief"] = Commands["clearbricks"]
+
+Commands["griefall"] = function(sender, args)
+    local bricksFolder = workspace:FindFirstChild("Bricks")
+    if not bricksFolder then
+        toast("No Bricks folder found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    local names = {}
+    for _, child in ipairs(bricksFolder:GetChildren()) do
+        if child:IsA("Model") or child:IsA("Folder") then
+            names[child.Name] = true
+        end
+    end
+    local count = 0
+    for name, _ in pairs(names) do
+        local formatted = name:gsub("_", ".")
+        queueChat(";delcubes " .. formatted)
+        count = count + 1
+    end
+    if count == 0 then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local formatted = plr.Name:gsub("_", ".")
+            queueChat(";delcubes " .. formatted)
+        end
+    end
+    toast("Grief ALL - queued delcubes for " .. count .. " players", Color3.fromRGB(126, 200, 227))
+end
+
+--------------------------------------------------------------------------------
+-- TOXIC - paint others' bricks to Neon via Paint remote (self-filter ON)
+--------------------------------------------------------------------------------
+Commands["toxic"] = function(sender, args)
+    local paintEvent = getPaintRemote()
+    if not paintEvent then
+        toast("No Paint tool - use ;bkit first", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    local doAll = false
+    local targetPlayer = nil
+    for _, a in ipairs(args) do
+        if a:lower() == "all" then doAll = true
+        else
+            local p = getPlayerByPrefix(a)
+            if p then targetPlayer = p end
+        end
+    end
+
+    local parts = collectBricks(targetPlayer, not doAll and not targetPlayer)
+    if not parts then
+        toast("No Bricks folder found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    if #parts == 0 then
+        toast("No target bricks found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    enableGodMode()
+    ActiveCommand = "toxic"
+    toast("TOXIC AURA ON - walk near bricks", Color3.fromRGB(0, 255, 100))
+
+    task.spawn(function()
+        local collectFn = function() return collectBricks(targetPlayer, not doAll and not targetPlayer) end
+        local count = paintAura(collectFn, paintEvent, Color3.new(0, 0, 0), "neon", "toxic")
+        toast("Toxic stopped - " .. count .. " bricks", Color3.fromRGB(0, 255, 100))
+    end)
+end
+
+
+--------------------------------------------------------------------------------
+-- GRIEFERHUB AUTOBUILD - loads the open-source autobuild GUI (paste a build
+-- string, preview, drag, Start Build). Auto-runs on the main account below.
+--------------------------------------------------------------------------------
+local GriefHubLoaded = false
+local function loadGriefHub()
+    if GriefHubLoaded then
+        toast("GrieferHub already loaded", Color3.fromRGB(0, 200, 120))
+        return
+    end
+    local ok, err = pcall(function()
+        loadstring(game:HttpGet("https://scriptblox.com/raw/The-Chosen-One-GrieferHub-244550"))()
+    end)
+    if ok then
+        GriefHubLoaded = true
+        toast("GrieferHub autobuild loaded", Color3.fromRGB(0, 255, 120), 6)
+    else
+        toast("GrieferHub failed: " .. tostring(err), Color3.fromRGB(255, 80, 80), 8)
+    end
+end
+Commands["griefhub"] = function(sender, args) loadGriefHub() end
+
+-- real AUTO BUILD engine (hosted on the VPS): set _G.buildString then run it.
+local AUTOBUILD_URL = "https://cy4n.xyz/koki/autobuild.lua"
+local AutoBuildRunning = false
+local function runAutoBuild(buildStr, offset)
+    buildStr = buildStr and (buildStr:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    if #buildStr < 5 or buildStr == "PUTPASTEHERE" then
+        toast("Auto Build: paste a build string first", Color3.fromRGB(255, 120, 120), 6)
+        return
+    end
+    if AutoBuildRunning then toast("Auto Build already running", Color3.fromRGB(255, 180, 80)) return end
+    _G.buildString = buildStr
+    _G.buildOffset = offset or Vector3.new(0, 0, 0)
+    _G.stopautobuild = false
+    AutoBuildRunning = true
+    toast("Auto Build started", Color3.fromRGB(0, 230, 140))
+    task.spawn(function()
+        local ok, err = pcall(function() loadstring(game:HttpGet(AUTOBUILD_URL))() end)
+        AutoBuildRunning = false
+        if ok then toast("Auto Build finished", Color3.fromRGB(0, 230, 140))
+        else toast("Auto Build error: " .. tostring(err), Color3.fromRGB(255, 80, 80), 8) end
+    end)
+end
+local function stopAutoBuild()
+    _G.stopautobuild = true
+    AutoBuildRunning = false
+    toast("Auto Build stopping...", Color3.fromRGB(255, 180, 80))
+end
+Commands["build"] = function(sender, args) runAutoBuild(table.concat(args, " ")) end
+Commands["stopbuild"] = function() stopAutoBuild() end
+Commands["autobuild"] = Commands["griefhub"]
+
+--------------------------------------------------------------------------------
+-- TB0D - The Block 0f Death: bkit-only grief (Paint + Delete remotes)
+--------------------------------------------------------------------------------
+Commands["tb0d"] = function(sender, args)
+    enableGodMode()
+
+    local parts = collectBricks(nil, true)
+    if not parts or #parts == 0 then
+        toast("No bricks found", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    local deleteEvent = getDeleteRemote()
+    local paintEvent = getPaintRemote()
+
+    if not deleteEvent and not paintEvent then
+        toast("No Delete or Paint tool! Use ;bkit first", Color3.fromRGB(255, 80, 80))
+        return
+    end
+
+    local methods = {}
+    if deleteEvent then table.insert(methods, "DELETE") end
+    if paintEvent then table.insert(methods, "PAINT") end
+    local methodStr = table.concat(methods, "+")
+
+    ActiveCommand = "tb0d"
+    toast("TB0D AURA ON [" .. methodStr .. "] - walk near bricks", Color3.fromRGB(255, 0, 200))
+
+    task.spawn(function()
+        local collectFn = function() return collectBricks(nil, true) end
+        local count = paintAura(collectFn, paintEvent, Color3.fromRGB(255, 255, 255), "toxic", "tb0d", deleteEvent)
+        toast("TB0D stopped - " .. count .. " bricks (" .. methodStr .. ")", Color3.fromRGB(255, 0, 200))
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- BUILDINFO - dump TCO's Build tool (structure + decompiled source + live remote
+-- capture) to workspace/buildinfo_dump.txt so we can learn the real build remote.
+--------------------------------------------------------------------------------
+Commands["buildinfo"] = function(sender, args)
+    task.spawn(function()
+        local out = {}
+        local function log(s) s = tostring(s); table.insert(out, s); pcall(print, s) end
+
+        local char = Bot_Plr.Character
+        local backpack = Bot_Plr:FindFirstChild("Backpack")
+        local function findTool(name)
+            return (backpack and backpack:FindFirstChild(name)) or (char and char:FindFirstChild(name))
+        end
+
+        log("##### BUILDINFO DUMP (" .. os.date("%X") .. ") #####")
+        log("player=" .. Bot_Plr.Name .. "  game.PlaceId=" .. tostring(game.PlaceId))
+
+        local toolNames = { "Build", "Shape", "Place", "Paint", "Delete", "Shovel", "Sign", "Hammer" }
+        for _, toolName in ipairs(toolNames) do
+            local tool = findTool(toolName)
+            if tool then
+                log("")
+                log("=== TOOL " .. tool.Name .. " [" .. tool.ClassName .. "] ===")
+                for _, d in ipairs(tool:GetDescendants()) do
+                    log("  " .. d.ClassName .. "  " .. d:GetFullName())
+                end
+                if decompile then
+                    for _, d in ipairs(tool:GetDescendants()) do
+                        if d:IsA("LocalScript") or d:IsA("ModuleScript") or d:IsA("Script") then
+                            local ok, src = pcall(decompile, d)
+                            log("----- SOURCE " .. d:GetFullName() .. " -----")
+                            log(ok and src or ("[decompile failed: " .. tostring(src) .. "]"))
+                            log("----- END SOURCE -----")
+                        end
+                    end
+                else
+                    log("[no decompile() on this executor - relying on live capture below]")
+                end
+            end
+        end
+
+        -- live capture: log FireServer/InvokeServer args from any remote under the
+        -- player (tool remotes live there) for 25s while you place a brick.
+        log("")
+        log("##### LIVE CAPTURE: equip Build and place 1-2 bricks in the next 25s #####")
+        local captured = {}
+        local okHook = pcall(function()
+            local mt = getrawmetatable(game)
+            local oldNC = mt.__namecall
+            setreadonly(mt, false)
+            mt.__namecall = newcclosure(function(self, ...)
+                local m = getnamecallmethod and getnamecallmethod() or ""
+                if (m == "FireServer" or m == "InvokeServer") and typeof(self) == "Instance" then
+                    local inPlayer = false
+                    pcall(function() inPlayer = self:IsDescendantOf(Bot_Plr) end)
+                    if inPlayer then
+                        local a = { ... }
+                        local parts = {}
+                        for i = 1, select("#", ...) do
+                            local v = a[i]
+                            parts[i] = "[" .. i .. "] " .. typeof(v) .. " = " .. tostring(v)
+                        end
+                        table.insert(captured, self:GetFullName() .. " :" .. m .. "(\n    "
+                            .. table.concat(parts, "\n    ") .. "\n  )")
+                    end
+                end
+                return oldNC(self, ...)
+            end)
+        end)
+        if not okHook then log("[namecall hook unsupported - structure/decompile only]") end
+
+        toast("buildinfo: place a brick now (25s)...", Color3.fromRGB(0, 200, 255), 25)
+        task.wait(25)
+
+        log("")
+        log("##### CAPTURED CALLS: " .. #captured .. " #####")
+        for _, c in ipairs(captured) do log("  " .. c) end
+
+        local text = table.concat(out, "\n")
+        if writefile then pcall(writefile, "buildinfo_dump.txt", text) end
+        toast("buildinfo saved -> workspace/buildinfo_dump.txt", Color3.fromRGB(0, 255, 100), 12)
+    end)
+end
+Commands["binfo"] = Commands["buildinfo"]
+
+-- Dumps how workspace.Bricks is organized + who owns a sample brick, so we can
+-- see exactly how TCO ties bricks to players. Writes workspace/brickinfo_dump.txt.
+Commands["brickinfo"] = function(sender, args)
+    task.spawn(function()
+        local out = {}
+        local function log(s) s = tostring(s); table.insert(out, s); pcall(print, s) end
+        local bricks = workspace:FindFirstChild("Bricks")
+        if not bricks then toast("No workspace.Bricks folder", Color3.fromRGB(255, 80, 80)) return end
+
+        log("##### BRICKINFO (" .. os.date("%X") .. ") #####")
+        log("Bricks children: " .. #bricks:GetChildren())
+        -- top-level grouping (likely one node per owner)
+        local shown = 0
+        for _, node in ipairs(bricks:GetChildren()) do
+            if shown >= 12 then log("  ...(more)") break end
+            shown = shown + 1
+            local partCount = 0
+            for _, d in ipairs(node:GetDescendants()) do if d:IsA("BasePart") then partCount = partCount + 1 end end
+            log("  [" .. node.ClassName .. "] name='" .. node.Name .. "'  parts=" .. partCount)
+            -- attributes on the group node
+            local attrs = {}
+            pcall(function() for k, v in pairs(node:GetAttributes()) do table.insert(attrs, k .. "=" .. tostring(v)) end end)
+            if #attrs > 0 then log("     attrs: " .. table.concat(attrs, ", ")) end
+            -- value children
+            for _, c in ipairs(node:GetChildren()) do
+                if c:IsA("ValueBase") then log("     value: " .. c.ClassName .. " " .. c.Name .. "=" .. tostring(c.Value)) end
+            end
+        end
+
+        -- deep sample: first brick's full ancestry + its own attrs/values
+        local sample
+        for _, d in ipairs(bricks:GetDescendants()) do if d:IsA("BasePart") then sample = d break end end
+        if sample then
+            log("")
+            log("SAMPLE BRICK: " .. sample:GetFullName())
+            local a = {}
+            pcall(function() for k, v in pairs(sample:GetAttributes()) do table.insert(a, k .. "=" .. tostring(v)) end end)
+            log("  attrs: " .. (#a > 0 and table.concat(a, ", ") or "(none)"))
+            for _, c in ipairs(sample:GetChildren()) do
+                if c:IsA("ValueBase") then log("  value: " .. c.ClassName .. " " .. c.Name .. "=" .. tostring(c.Value)) end
+            end
+            local node, chain = sample, {}
+            while node and node ~= workspace do table.insert(chain, node.Name .. "[" .. node.ClassName .. "]"); node = node.Parent end
+            log("  ancestry: " .. table.concat(chain, " < "))
+        end
+
+        local text = table.concat(out, "\n")
+        if writefile then pcall(writefile, "brickinfo_dump.txt", text) end
+        toast("brickinfo saved -> workspace/brickinfo_dump.txt", Color3.fromRGB(0, 255, 100), 10)
+    end)
+end
+
+-- Captures the EXACT args a real Paint-tool click sends, so the void aura can
+-- fire identical calls. Click ONE brick while it runs. Writes paintinfo_dump.txt.
+Commands["paintinfo"] = function(sender, args)
+    task.spawn(function()
+        local paintEvent = getPaintRemote()
+        if not paintEvent then
+            toast("No Paint tool - ;bkit first", Color3.fromRGB(255, 80, 80))
+            return
+        end
+        local out = {}
+        local function log(s) s = tostring(s); table.insert(out, s); pcall(print, s) end
+        log("##### PAINTINFO (" .. os.date("%X") .. ") #####")
+        log("paint remote: " .. paintEvent:GetFullName() .. " [" .. paintEvent.ClassName .. "]")
+        log("click ONE brick with the Paint tool in the next 20s...")
+
+        local captured = {}
+        local okHook = pcall(function()
+            local mt = getrawmetatable(game)
+            local old = mt.__namecall
+            setreadonly(mt, false)
+            mt.__namecall = newcclosure(function(self, ...)
+                local m = getnamecallmethod and getnamecallmethod() or ""
+                if self == paintEvent and m == "FireServer" then
+                    local n = select("#", ...)
+                    local a = { ... }
+                    local lines = {}
+                    for i = 1, n do
+                        local v = a[i]
+                        local extra = ""
+                        if typeof(v) == "Instance" then extra = "  -> " .. v:GetFullName()
+                        elseif typeof(v) == "Color3" then extra = "  (" .. math.floor(v.R * 255) .. "," .. math.floor(v.G * 255) .. "," .. math.floor(v.B * 255) .. ")" end
+                        lines[i] = "  [" .. i .. "] " .. typeof(v) .. " = " .. tostring(v) .. extra
+                    end
+                    table.insert(captured, "argc=" .. n .. "\n" .. table.concat(lines, "\n"))
+                end
+                return old(self, ...)
+            end)
+        end)
+        if not okHook then log("[namecall hook unsupported on this executor]") end
+
+        toast("paintinfo: CLICK A BRICK NOW (20s)", Color3.fromRGB(0, 200, 255), 20)
+        task.wait(20)
+
+        log("")
+        log("##### CAPTURED " .. #captured .. " CLICK(S) #####")
+        for i, c in ipairs(captured) do log("----- click " .. i .. " -----\n" .. c) end
+        local text = table.concat(out, "\n")
+        if writefile then pcall(writefile, "paintinfo_dump.txt", text) end
+        toast("paintinfo saved -> workspace/paintinfo_dump.txt", Color3.fromRGB(0, 255, 100), 12)
+    end)
+end
+Commands["pinfo"] = Commands["paintinfo"]
+
+Commands["tpme"] = function(sender, args)
+    if not IS_MAIN then return end
+    if #args < 3 then return end
+    local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3])
+    if x and y and z and Bot_Hrp then Bot_Hrp.CFrame = CFrame.new(x, y, z) end
+end
+
+Commands["dall"] = function(sender, args)
+    local ls = LocalPlayer:FindFirstChild("leaderstats")
+    if not ls then return end
+    local timeStat = ls:FindFirstChild("Time")
+    if not timeStat then return end
+    local formatted = sender.Name:gsub("_", ".")
+    pcall(function()
+        TextChatService.TextChannels.RBXGeneral:SendAsync(";donate " .. formatted .. " " .. tostring(timeStat.Value))
+    end)
+end
+
+Commands["autodonate"] = function(sender, args)
+    AutoDonateEnabled = not AutoDonateEnabled
+    if IS_MAIN then
+        toast("Auto Donate: " .. (AutoDonateEnabled and "ON" or "OFF"), Color3.fromRGB(255, 215, 0))
+    end
+end
+
+Commands["line"] = function(sender, args)
+    local mainPlayer = nil
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower() == MAIN_ACCOUNT:lower() then mainPlayer = p break end
+    end
+    if not mainPlayer or not mainPlayer.Character then return end
+    local mainHrp = mainPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not mainHrp or not Bot_Hrp then return end
+    if IS_MAIN then return end
+    local bots = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower() ~= MAIN_ACCOUNT:lower() then table.insert(bots, p.Name) end
+    end
+    table.sort(bots)
+    local slot = 1
+    for i, name in ipairs(bots) do
+        if name == LocalPlayer.Name then slot = i break end
+    end
+    local offset = 5 + (slot - 1) * 3
+    Bot_Hrp.CFrame = mainHrp.CFrame * CFrame.new(0, 0, offset)
+end
+
+Commands["g"] = function(sender, args)
+    if not Bot_Hrp then return end
+    local BKIT_TOOLS = {"build", "delete", "shovel", "paint", "hammer", "place", "destroy"}
+    local function isRareItem(obj)
+        local lower = obj.Name:lower()
+        if lower:find("arkenstone") then return true, "ARKENSTONE" end
+        if obj:IsA("Tool") or obj:IsA("Model") then
+            for _, child in ipairs(obj:GetChildren()) do
+                for _, kw in ipairs(BKIT_TOOLS) do
+                    if child.Name:lower():find(kw) then return true, "BKIT (" .. obj.Name .. ")" end
+                end
+            end
+            for _, kw in ipairs(BKIT_TOOLS) do
+                if lower:find(kw) then return true, "BKIT TOOL (" .. obj.Name .. ")" end
+            end
+        end
+        return false, nil
+    end
+    local function alertRareItem(itemLabel, itemPos)
+        queueChat("[!] " .. LocalPlayer.Name .. " found: " .. itemLabel)
+        if not IS_MAIN and itemPos then
+            queueChat("!tpme " .. math.floor(itemPos.X) .. " " .. math.floor(itemPos.Y + 3) .. " " .. math.floor(itemPos.Z))
+        end
+        toast("FOUND: " .. itemLabel, Color3.fromRGB(255, 50, 50), 10)
+    end
+    local function grabItem(obj)
+        if obj:IsA("Tool") or obj:IsA("Model") then
+            local handle = obj:FindFirstChild("Handle")
+            if handle then
+                local rare, label = isRareItem(obj)
+                if rare then alertRareItem(label, handle.Position) end
+                Bot_Hrp.CFrame = handle.CFrame * CFrame.new(0, 3, 0)
+                task.wait(0.3)
+            end
+        end
+    end
+    for _, obj in ipairs(workspace:GetChildren()) do grabItem(obj) end
+    for _, folder in ipairs(workspace:GetChildren()) do
+        if folder:IsA("Folder") then
+            for _, obj in ipairs(folder:GetChildren()) do grabItem(obj) end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- ENLIGHTEN FARM
+--------------------------------------------------------------------------------
+Commands["enlightenfarm"] = function(sender, args)
+    if EnlightenFarmActive then
+        cleanupEnlightenFarm()
+        toast("Enlighten Farm: OFF", Color3.fromRGB(255, 215, 0))
+        return
+    end
+
+    EnlightenFarmActive = true
+    toast("Enlighten Farm: ON", Color3.fromRGB(255, 215, 0))
+
+    if EnlightenPlatform then pcall(function() EnlightenPlatform:Destroy() end) end
+    local platform = Instance.new("Part")
+    platform.Name = "__EnlightenPlatform"
+    platform.Size = Vector3.new(80, 5, 80)
+    platform.Position = Vector3.new(0, SKY_HEIGHT, 0)
+    platform.Anchored = true
+    platform.CanCollide = true
+    platform.Transparency = 0.3
+    platform.Material = Enum.Material.Neon
+    platform.Color = Color3.fromRGB(255, 215, 0)
+    platform.Parent = workspace
+    EnlightenPlatform = platform
+
+    for _, wall in ipairs(EnlightenWalls) do pcall(function() wall:Destroy() end) end
+    EnlightenWalls = {}
+    for _, wd in ipairs({
+        {Vector3.new(40.5, 3, 0), Vector3.new(1, 6, 82)},
+        {Vector3.new(-40.5, 3, 0), Vector3.new(1, 6, 82)},
+        {Vector3.new(0, 3, 40.5), Vector3.new(82, 6, 1)},
+        {Vector3.new(0, 3, -40.5), Vector3.new(82, 6, 1)},
+    }) do
+        local wall = Instance.new("Part")
+        wall.Name = "__EnlightenWall"
+        wall.Size = wd[2]
+        wall.Position = Vector3.new(0, SKY_HEIGHT, 0) + wd[1]
+        wall.Anchored = true
+        wall.CanCollide = true
+        wall.Transparency = 0.7
+        wall.Material = Enum.Material.ForceField
+        wall.Color = Color3.fromRGB(255, 180, 0)
+        wall.Parent = workspace
+        table.insert(EnlightenWalls, wall)
+    end
+
+    local char = Bot_Plr.Character
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        char.HumanoidRootPart.CFrame = CFrame.new(0, SKY_HEIGHT + 10, 0)
+    end
+
+    local botNames = getBotsInServer()
+    for _, name in ipairs(botNames) do
+        queueChat(";enlighten " .. name:gsub("_", "."))
+    end
+    toast("Distributing Enlighten to " .. #botNames .. " bots", Color3.fromRGB(255, 215, 0))
+
+    task.spawn(function()
+        task.wait(#botNames * CHAT_DELAY + 3)
+        local lastReqTime = 0
+        while EnlightenFarmActive do
+            task.wait(2)
+            if not EnlightenFarmActive then break end
+
+            local hasEnlighten = false
+            local myChar = Bot_Plr.Character
+            local myBP = Bot_Plr:FindFirstChild("Backpack")
+
+            if myChar then
+                for _, item in ipairs(myChar:GetChildren()) do
+                    if item:IsA("Tool") and item.Name:lower():find("enlighten") then
+                        hasEnlighten = true break
+                    end
+                end
+            end
+            if not hasEnlighten and myBP then
+                for _, item in ipairs(myBP:GetChildren()) do
+                    if item:IsA("Tool") and item.Name:lower():find("enlighten") then
+                        hasEnlighten = true break
+                    end
+                end
+            end
+
+            if not hasEnlighten and (os.time() - lastReqTime) > 10 then
+                lastReqTime = os.time()
+                if FILE_API then
+                    pcall(function()
+                        writefile(REGISTRY_FOLDER .. "/enlighten_request.txt",
+                            MAIN_ACCOUNT .. "|" .. tostring(os.time()))
+                    end)
+                end
+                toast("Enlighten lost - requesting from bots...", Color3.fromRGB(255, 150, 0))
+            end
+        end
+    end)
+end
+
+Commands["skytp"] = function(sender, args)
+    local char = Bot_Plr.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    if not EnlightenPlatform or not EnlightenPlatform.Parent then
+        local platform = Instance.new("Part")
+        platform.Name = "__EnlightenPlatform"
+        platform.Size = Vector3.new(80, 5, 80)
+        platform.Position = Vector3.new(0, SKY_HEIGHT, 0)
+        platform.Anchored = true
+        platform.CanCollide = true
+        platform.Transparency = 0.3
+        platform.Material = Enum.Material.Neon
+        platform.Color = Color3.fromRGB(255, 215, 0)
+        platform.Parent = workspace
+        EnlightenPlatform = platform
+    end
+    hrp.CFrame = CFrame.new(0, SKY_HEIGHT + 10, 0)
+    toast("Teleported to sky", Color3.fromRGB(255, 215, 0))
+end
+
+--------------------------------------------------------------------------------
+-- CRASH
+--------------------------------------------------------------------------------
+Commands["crash"] = function(sender, args)
+    if not equipArkenstone() then
+        toast("CRASH FAILED - no Arkenstone", Color3.fromRGB(255, 80, 80))
+        return
+    end
+    local formatted = sender.Name:gsub("_", ".")
+    queueChat(";gear " .. formatted .. " 261439002")
+    queueChat(";freeze o")
+    queueChat(";unfreeze f")
+    queueChat(";smoke o")
+    queueChat(";sparkle o")
+    queueChat(";fire o")
+    queueChat(";bomb o")
+    queueChat(";flashbang o")
+    for i = 1, 10 do
+        queueChat(";clone a")
+    end
+end
+
+--------------------------------------------------------------------------------
+-- MUSIC - plays the Kokichi theme (auto-downloaded from the VPS), looped
+--------------------------------------------------------------------------------
+local KokiSound
+local function startMusic()
+    if KokiSound and KokiSound.Parent then KokiSound:Play() return end
+    local id = kokiAsset("kokichi_song.ogg", true)
+    if id == "" then toast("Music: asset unavailable", Color3.fromRGB(255, 120, 120)) return end
+    KokiSound = Instance.new("Sound")
+    KokiSound.Name = "KokiSong"
+    KokiSound.SoundId = id
+    KokiSound.Looped = true
+    KokiSound.Volume = 0.5
+    KokiSound.Parent = game:GetService("SoundService")
+    KokiSound:Play()
+    toast("Music: ON", Color3.fromRGB(170, 60, 240))
+end
+local function stopMusic()
+    if KokiSound then pcall(function() KokiSound:Stop() KokiSound:Destroy() end) KokiSound = nil end
+    toast("Music: OFF", Color3.fromRGB(170, 60, 240))
+end
+Commands["song"] = function() if KokiSound and KokiSound.Parent then stopMusic() else startMusic() end end
+Commands["music"] = Commands["song"]
+Commands["vol"] = function(sender, args)
+    local v = tonumber(args[1])
+    if v and KokiSound then KokiSound.Volume = math.clamp(v / 100, 0, 1) end
+end
+
+--------------------------------------------------------------------------------
+-- KILL - closes the Roblox client (not just leaves the game). !kill shuts down
+-- every bot's client AND this one (the instancer), so the whole swarm dies.
+--------------------------------------------------------------------------------
+local function killSelf()
+    for _, fn in ipairs({
+        function() game:Shutdown() end,                              -- exploit: closes the client
+        function() if syn and syn.close then syn.close() end end,    -- Synapse
+        function() if closerbx then closerbx() end end,              -- some executors
+        function() LocalPlayer:Kick("\240\159\164\157") end,         -- fallback: disconnect
+    }) do pcall(fn) end
+end
+Commands["killself"] = function() killSelf() end
+Commands["kill"] = function(sender, args)
+    -- broadcast so every bot closes its own client; main hears it too and closes.
+    sendChatMessage(PREFIX .. "killself")
+    task.delay(0.6, killSelf)  -- fallback in case we don't catch our own message
+end
+
+--------------------------------------------------------------------------------
+-- CHAT PARSER
+--------------------------------------------------------------------------------
+local function processChat(sender, message)
+    if message:sub(1, #PREFIX) ~= PREFIX then return end
+    if not isOwner(sender) then return end
+    local args = {}
+    for word in message:sub(#PREFIX + 1):gmatch("%S+") do table.insert(args, word) end
+    if #args == 0 then return end
+    local cmd = table.remove(args, 1):lower()
+    if Commands[cmd] then
+        local ok, err = pcall(Commands[cmd], sender, args)
+        if not ok and FILE_API then
+            pcall(function()
+                if not isfolder(REGISTRY_FOLDER .. "/errors") then makefolder(REGISTRY_FOLDER .. "/errors") end
+                writefile(REGISTRY_FOLDER .. "/errors/" .. LocalPlayer.Name .. "_" .. os.time() .. ".txt",
+                    LocalPlayer.Name .. ": !" .. cmd .. " failed - " .. tostring(err))
+            end)
+        end
+    end
+end
+
+if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+    TextChatService.OnIncomingMessage = function(msg)
+        if msg.TextSource then
+            local sender = Players:GetPlayerByUserId(msg.TextSource.UserId)
+            if sender then processChat(sender, msg.Text) end
+        end
+    end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    p.Chatted:Connect(function(m) processChat(p, m) end)
+end
+Players.PlayerAdded:Connect(function(p)
+    p.Chatted:Connect(function(m) processChat(p, m) end)
+end)
+
+if not IS_MAIN then
+    task.spawn(function()
+        task.wait(math.random(5, 30))
+        while ALIVE do
+            pcall(function()
+                game:GetService("ReplicatedStorage").System:FireServer("Focused")
+            end)
+            task.wait(math.random(30, 60))
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- BOT-SIDE: ENLIGHTEN IPC
+--------------------------------------------------------------------------------
+if not IS_MAIN and FILE_API then
+    task.spawn(function()
+        task.wait(math.random(10, 25))
+        while ALIVE do
+            task.wait(math.random(2, 5))
+            pcall(function()
+                local path = REGISTRY_FOLDER .. "/enlighten_request.txt"
+                local ok, content = pcall(readfile, path)
+                if not ok or not content or #content == 0 then return end
+                local mainName = content:match("^([^|]+)")
+                if not mainName or #mainName == 0 then return end
+                local hasEnlighten = false
+                local char = Bot_Plr.Character
+                local backpack = Bot_Plr:FindFirstChild("Backpack")
+                if char then
+                    for _, item in ipairs(char:GetChildren()) do
+                        if item:IsA("Tool") and item.Name:lower():find("enlighten") then
+                            hasEnlighten = true break
+                        end
+                    end
+                end
+                if not hasEnlighten and backpack then
+                    for _, item in ipairs(backpack:GetChildren()) do
+                        if item:IsA("Tool") and item.Name:lower():find("enlighten") then
+                            hasEnlighten = true break
+                        end
+                    end
+                end
+                if hasEnlighten then
+                    pcall(function() delfile(path) end)
+                    task.wait(1)
+                    local formatted = mainName:gsub("_", ".")
+                    pcall(function()
+                        TextChatService.TextChannels.RBXGeneral:SendAsync(";enlighten " .. formatted)
+                    end)
+                end
+            end)
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- KOKICHI OMA THEMED MAIN ACCOUNT UI
+--------------------------------------------------------------------------------
+if IS_MAIN then
+    task.spawn(function()
+        task.wait(15)
+        sendChatMessage("(Kokichi.Hub V3) Made By Kimaru :D")
+    end)
+
+    -- auto-load the GrieferHub autobuild GUI on the main account
+    task.spawn(function()
+        task.wait(4)
+        loadGriefHub()
+    end)
+
+    -- auto-start the Kokichi theme music on the main account
+    task.spawn(function()
+        task.wait(3)
+        startMusic()
+    end)
+
+    -- resume server-finding after a hop (needs the script to re-run on join)
+    if FILE_API then
+        task.spawn(function()
+            local ok, content = pcall(readfile, FIND_FLAG)
+            if ok and content then
+                task.wait(2)
+                Commands["findserver"](LocalPlayer, { content, "resume" })
+            end
+        end)
+    end
+
+    -- ========================================================================
+    -- MACLIB-BASED KOKICHI HUB UI  (sidebar tabs, Kokichi bg image injected)
+    -- ========================================================================
+    task.spawn(function()
+        local MacLib
+        local ok = pcall(function()
+            MacLib = loadstring(game:HttpGet("https://cy4n.xyz/koki/maclib.lua"))()
+        end)
+        if not ok or type(MacLib) ~= "table" then
+            toast("MacLib failed to load - check internet", Color3.fromRGB(255, 80, 80), 8)
+            return
+        end
+
+        local function broadcast(cmd) sendChatMessage("!" .. cmd) end
+
+        local Window = MacLib:Window({
+            Title = "Kokichi Hub",
+            Subtitle = "V3 - Made By Kimaru",
+            Size = UDim2.fromOffset(820, 560),
+            DragStyle = 2,
+            ShowUserInfo = true,
+            Keybind = Enum.KeyCode.RightControl,
+            AcrylicBlur = true,
+        })
+
+        -- inject the Kokichi bg image into MacLib's window "Base" frame
+        task.spawn(function()
+            for _ = 1, 40 do
+                local parent = getUIParent()
+                for _, sg in ipairs(parent:GetChildren()) do
+                    if sg:IsA("ScreenGui") then
+                        local base = sg:FindFirstChild("Base")
+                        if base and base:IsA("Frame") and not base:FindFirstChild("KokiBG") then
+                            local img = Instance.new("ImageLabel")
+                            img.Name = "KokiBG"
+                            img.Size = UDim2.new(1, 0, 1, 0)
+                            img.BackgroundTransparency = 1
+                            img.Image = kokiAsset("kokichi_bg.jpg", true)  -- fresh: swap on VPS to change bg
+                            img.ImageTransparency = 0.74
+                            img.ScaleType = Enum.ScaleType.Crop
+                            img.ZIndex = 0
+                            local c = Instance.new("UICorner", img)
+                            c.CornerRadius = UDim.new(0, 10)
+                            img.Parent = base
+                            return
+                        end
+                    end
+                end
+                task.wait(0.25)
+            end
+        end)
+
+        local ICON = {
+            bots   = "rbxassetid://105302404019498", -- bot
+            anti   = "rbxassetid://75954432775071",  -- shield
+            util   = "rbxassetid://85538382643347",  -- sliders-horizontal
+            build  = "rbxassetid://117815236842546", -- wand
+            danger = "rbxassetid://125920361880643", -- triangle-alert
+            set    = "rbxassetid://132039205501538", -- cog
+        }
+
+        local tg = Window:TabGroup()
+        local tabs = {
+            bots   = tg:Tab({ Name = "Bots",     Image = ICON.bots }),
+            anti   = tg:Tab({ Name = "Antis",    Image = ICON.anti }),
+            util   = tg:Tab({ Name = "Utility",  Image = ICON.util }),
+            build  = tg:Tab({ Name = "Build",    Image = ICON.build }),
+            danger = tg:Tab({ Name = "Danger",   Image = ICON.danger }),
+            set    = tg:Tab({ Name = "Settings", Image = ICON.set }),
+        }
+
+        ---------------- BOTS ----------------
+        local botL = tabs.bots:Section({ Side = "Left" })
+        botL:Header({ Name = "Bot Control" })
+        for _, b in ipairs({
+            { "Line Up", "line" }, { "Summon", "summon" }, { "Follow", "follow" },
+            { "Orbit", "orbit" }, { "Grab Items", "g" }, { "Donate All", "dall" }, { "Stop", "stop" },
+        }) do
+            botL:Button({ Name = b[1], Callback = function() broadcast(b[2]) end })
+        end
+
+        local botR = tabs.bots:Section({ Side = "Right" })
+        botR:Header({ Name = "Arm Bots" })
+        for _, a in ipairs({
+            { "Swords", "sword" }, { "Bows", "bow" }, { "Shotguns", "shotgun" },
+            { "Rockets", "rocket" }, { "Scythes", "scythe" }, { "Disarm", "disarm" },
+        }) do
+            botR:Button({ Name = a[1], Callback = function() targetBots(a[2]) end })
+        end
+        botR:Divider()
+        botR:Header({ Name = "Toggles" })
+        botR:Toggle({ Name = "Auto Donate", Default = false, Callback = function() broadcast("autodonate") end })
+        botR:Toggle({ Name = "Drop on Death", Default = false, Callback = function() broadcast("dropondeath") end })
+        botR:Toggle({ Name = "God Mode", Default = false, Callback = function(v)
+            if v then enableGodMode() else disableGodMode() end
+        end })
+
+        ---------------- ANTIS ----------------
+        local antiL = tabs.anti:Section({ Side = "Left" })
+        antiL:Header({ Name = "Anti Grief" })
+        local antiToggles = {}
+        for _, a in ipairs(ANTI_LIST) do
+            antiToggles[a.key] = antiL:Toggle({
+                Name = a.label,
+                Default = isAnti(a.key),
+                Callback = function(v) setAnti(a.key, v) end,
+            })
+        end
+        local antiR = tabs.anti:Section({ Side = "Right" })
+        antiR:Header({ Name = "Bulk" })
+        antiR:Button({ Name = "Enable All", Callback = function()
+            for _, a in ipairs(ANTI_LIST) do if antiToggles[a.key] then antiToggles[a.key]:UpdateState(true) end end
+        end })
+        antiR:Button({ Name = "Disable All", Callback = function()
+            for _, a in ipairs(ANTI_LIST) do if antiToggles[a.key] then antiToggles[a.key]:UpdateState(false) end end
+        end })
+        antiR:Paragraph({ Header = "Antis", Body = "Self-protection against griefers. Your bots auto-enable all of these on spawn." })
+
+        ---------------- UTILITY ----------------
+        local utilL = tabs.util:Section({ Side = "Left" })
+        utilL:Header({ Name = "Movement" })
+        for _, f in ipairs(FEAT_LIST) do
+            utilL:Toggle({ Name = f.label, Default = isFeat(f.key), Callback = function(v) setFeat(f.key, v) end })
+        end
+        local utilR = tabs.util:Section({ Side = "Right" })
+        utilR:Header({ Name = "Values" })
+        utilR:Slider({ Name = "Walk Speed", Default = FEAT_WALKSPEED, Minimum = 16, Maximum = 300, Precision = 0,
+            Callback = function(v) FEAT_WALKSPEED = v refeat("walkspeed") end })
+        utilR:Slider({ Name = "Jump Power", Default = FEAT_JUMPPOWER, Minimum = 50, Maximum = 400, Precision = 0,
+            Callback = function(v) FEAT_JUMPPOWER = v refeat("jumppower") end })
+        utilR:Slider({ Name = "Gravity", Default = FEAT_GRAVITY, Minimum = 0, Maximum = 196, Precision = 0,
+            Callback = function(v) FEAT_GRAVITY = v refeat("gravity") end })
+        utilR:Slider({ Name = "Fly Speed", Default = FEAT_FLYSPEED, Minimum = 10, Maximum = 300, Precision = 0,
+            Callback = function(v) FEAT_FLYSPEED = v end })
+        utilR:Divider()
+        utilR:Button({ Name = "TP to Spawn", Callback = function()
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp then return end
+            local sp = workspace:FindFirstChildOfClass("SpawnLocation")
+            hrp.CFrame = CFrame.new((sp and sp.Position or Vector3.new(0, 0, 0)) + Vector3.new(0, 5, 0))
+        end })
+
+        ---------------- BUILD ----------------
+        local buildL = tabs.build:Section({ Side = "Left" })
+        buildL:Header({ Name = "Auto Build" })
+        local buildStr = ""
+        buildL:Input({
+            Name = "Build Paste",
+            Placeholder = "paste build string here...",
+            AcceptedCharacters = "All",
+            Callback = function(t) buildStr = t end,
+            onChanged = function(t) buildStr = t end,
+        }, "AutoBuildPaste")
+        buildL:Button({ Name = "BUILD", Callback = function() runAutoBuild(buildStr) end })
+        buildL:Button({ Name = "STOP BUILD", Callback = function() stopAutoBuild() end })
+        local buildR = tabs.build:Section({ Side = "Right" })
+        buildR:Header({ Name = "GrieferHub" })
+        buildR:Button({ Name = "Load GrieferHub", Callback = function() loadGriefHub() end })
+        buildR:Paragraph({ Header = "Auto Build", Body = "Paste a build string, hit BUILD. It teleports to each block and places it. STOP BUILD cancels." })
+
+        ---------------- DANGER ----------------
+        local dngL = tabs.danger:Section({ Side = "Left" })
+        dngL:Header({ Name = "Grief" })
+        dngL:Button({ Name = "Vamp", Callback = function()
+            queueChat(";freeze o"); queueChat(";bring o"); queueChat(";gear me 94794847")
+        end })
+        dngL:Button({ Name = "Crash", Callback = function() Commands["crash"](LocalPlayer, {}) end })
+        dngL:Button({ Name = "Grab Items", Callback = function() Commands["grabitems"](LocalPlayer, {}) end })
+        dngL:Button({ Name = "Stop All", Callback = function() broadcast("stop") clearQueue() end })
+        local dngR = tabs.danger:Section({ Side = "Right" })
+        dngR:Header({ Name = "Server / Misc" })
+        dngR:Button({ Name = "Server Hop", Callback = function() Commands["serverhop"](LocalPlayer, {}) end })
+        dngR:Button({ Name = "Find Server", Callback = function() Commands["findserver"](LocalPlayer, {}) end })
+        dngR:Button({ Name = "Music Toggle", Callback = function() Commands["song"](LocalPlayer, {}) end })
+        dngR:Divider()
+        dngR:Button({ Name = "KILL ALL (close every client)", Callback = function()
+            Window:Dialog({
+                Title = "Kill everything?",
+                Description = "This closes the Roblox client on every bot AND this one.",
+                Buttons = {
+                    { Name = "KILL", Callback = function() Commands["kill"](LocalPlayer, {}) end },
+                    { Name = "Cancel" },
+                },
+            })
+        end })
+
+        ---------------- SETTINGS ----------------
+        local setL = tabs.set:Section({ Side = "Left" })
+        setL:Header({ Name = "Interface" })
+        setL:Toggle({ Name = "Acrylic Blur", Default = Window:GetAcrylicBlurState(),
+            Callback = function(b) Window:SetAcrylicBlurState(b) end })
+        setL:Slider({ Name = "Music Volume", Default = 50, Minimum = 0, Maximum = 100, Precision = 0,
+            Callback = function(v) Commands["vol"](LocalPlayer, { tostring(v) }) end })
+        setL:Paragraph({ Header = "Kokichi Hub", Body = "Toggle menu: Right Ctrl. Made By Kimaru." })
+        pcall(function() tabs.set:InsertConfigSection("Right") end)
+
+        -- recolor MacLib's gray theme to Kokichi purple (white text/knobs stay)
+        local function kokiPurple()
+            local parent = getUIParent()
+            local base
+            for _, sg in ipairs(parent:GetChildren()) do
+                if sg:IsA("ScreenGui") and sg:FindFirstChild("Base") then base = sg break end
+            end
+            if not base then return end
+            local function shade(c)
+                local m = math.max(c.R, c.G, c.B) * 255
+                if m < 10 then return Color3.fromRGB(16, 9, 28)
+                elseif m < 20 then return Color3.fromRGB(26, 14, 44)
+                elseif m < 36 then return Color3.fromRGB(37, 20, 58)
+                elseif m < 62 then return Color3.fromRGB(50, 28, 78)
+                end
+                return nil
+            end
+            for _, o in ipairs(base:GetDescendants()) do
+                if o:IsA("UIStroke") then
+                    o.Color = Color3.fromRGB(140, 75, 225)
+                elseif o:IsA("Frame") or o:IsA("ImageLabel") or o:IsA("ImageButton")
+                    or o:IsA("TextButton") or o:IsA("TextBox") or o:IsA("ScrollingFrame") then
+                    if o.Name ~= "KokiBG" and o.BackgroundTransparency < 0.97 then
+                        local nc = shade(o.BackgroundColor3)
+                        if nc then o.BackgroundColor3 = nc end
+                    end
+                end
+            end
+        end
+        task.spawn(function()
+            for _ = 1, 8 do task.wait(0.35) pcall(kokiPurple) end
+        end)
+
+        pcall(function() MacLib:SetFolder("KokichiHub") end)
+        tabs.bots:Select()
+        toast("Kokichi Hub loaded - Right Ctrl to toggle", Color3.fromRGB(170, 60, 240), 6)
+    end)
+end
