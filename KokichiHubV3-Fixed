@@ -2884,8 +2884,135 @@ Commands["export"] = function(sender, args)
     local toClip = (typeof(setclipboard) == "function" and pcall(setclipboard, str))
         or (typeof(toclipboard) == "function" and pcall(toclipboard, str))
     if FILE_API then pcall(writefile, "kokichi_build_export.txt", str) end
+    _G.__KOKI_LAST_BUILD = str   -- remembered so "Save Build" can store it with a name
     toast("Exported " .. #parts .. " blocks" .. (toClip and " -> clipboard" or "")
         .. " + kokichi_build_export.txt", Color3.fromRGB(0, 230, 140), 10)
+end
+
+--------------------------------------------------------------------------------
+-- SAVED BUILDS (.kokichi files on disk) + BOT TEAM ASSIGNMENT
+--  Files live in the executor folder under KokichiHub/<name>.kokichi.
+--  (A Roblox executor can't open a native Windows "Save As" dialog, so the name
+--   is typed in the hub and the file is written into the executor folder.)
+--------------------------------------------------------------------------------
+local KOKI_BUILD_DIR = "KokichiHub"
+local BUILD_JOB_DIR = REGISTRY_FOLDER .. "/buildjobs"
+
+local function sanitizeName(name)
+    name = tostring(name or ""):gsub("[^%w%-_ ]", ""):gsub("%s+", "_")
+    if #name == 0 then name = "build_" .. os.time() end
+    return name:sub(1, 40)
+end
+
+local function ensureBuildDir()
+    if not FILE_API then return false end
+    local ok = pcall(function()
+        if not isfolder(KOKI_BUILD_DIR) then makefolder(KOKI_BUILD_DIR) end
+    end)
+    return ok
+end
+
+-- save a build string under a name as KokichiHub/<name>.kokichi (JSON wrapper)
+local function saveBuild(name, buildStr)
+    if not FILE_API then return nil, "no file access on this executor" end
+    if not buildStr or #buildStr < 5 then return nil, "nothing to save (build string is empty)" end
+    ensureBuildDir()
+    name = sanitizeName(name)
+    local blocks = select(2, buildStr:gsub("|", "|"))
+    local data = game:GetService("HttpService"):JSONEncode({
+        name = name, build = buildStr, blocks = blocks, saved = os.time(), fmt = "kokichi1",
+    })
+    local path = KOKI_BUILD_DIR .. "/" .. name .. ".kokichi"
+    local ok, err = pcall(writefile, path, data)
+    if not ok then return nil, tostring(err) end
+    return path, blocks
+end
+
+local function listBuilds()
+    local out = {}
+    if not FILE_API then return out end
+    pcall(function()
+        if not isfolder(KOKI_BUILD_DIR) then return end
+        for _, p in ipairs(listfiles(KOKI_BUILD_DIR)) do
+            local n = p:match("([^/\\]+)%.kokichi$")
+            if n then out[#out + 1] = n end
+        end
+    end)
+    table.sort(out)
+    return out
+end
+
+local function loadBuild(name)
+    if not FILE_API then return nil end
+    name = sanitizeName(name)
+    local path = KOKI_BUILD_DIR .. "/" .. name .. ".kokichi"
+    local ok, content = pcall(readfile, path)
+    if not ok or not content then return nil end
+    local okj, data = pcall(function() return game:GetService("HttpService"):JSONDecode(content) end)
+    if okj and type(data) == "table" and data.build then return data.build, data end
+    return content  -- plain fallback if it was a raw string
+end
+
+local function deleteBuild(name)
+    if not FILE_API then return end
+    pcall(function() delfile(KOKI_BUILD_DIR .. "/" .. sanitizeName(name) .. ".kokichi") end)
+end
+
+-- split a build string into n disjoint chunks (round-robin by block) so a team of
+-- bots each builds a DIFFERENT part instead of all dogpiling the same brick.
+local function splitBuildString(str, n)
+    if n < 1 then n = 1 end
+    local segs = {}
+    for seg in str:gmatch("|[^|]+") do segs[#segs + 1] = seg end
+    local chunks = {}
+    for i = 1, n do chunks[i] = {} end
+    for i, seg in ipairs(segs) do
+        local b = ((i - 1) % n) + 1
+        table.insert(chunks[b], seg)
+    end
+    local out = {}
+    for i = 1, n do out[i] = table.concat(chunks[i]) end
+    return out
+end
+
+-- bot players currently in the server that are registered + alive on heartbeat
+local function getBotPlayersInServer()
+    local botSet = getRegisteredBotNames()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and botSet[p.Name:lower()] then list[#list + 1] = p end
+    end
+    return list
+end
+
+-- hand a build to a team of bots: split it and drop one job file per bot.
+-- each bot polls buildjobs/<its name>.txt, builds its slice, deletes the file.
+local function assignBuildToBots(buildStr, botPlayers)
+    if not FILE_API then toast("No file access - can't assign to bots", Color3.fromRGB(255, 80, 80)) return end
+    if not buildStr or #buildStr < 5 then toast("No build selected", Color3.fromRGB(255, 80, 80)) return end
+    if #botPlayers == 0 then toast("No bots in this server to assign", Color3.fromRGB(255, 180, 0)) return end
+    pcall(function()
+        if not isfolder(REGISTRY_FOLDER) then makefolder(REGISTRY_FOLDER) end
+        if not isfolder(BUILD_JOB_DIR) then makefolder(BUILD_JOB_DIR) end
+    end)
+    local chunks = splitBuildString(buildStr, #botPlayers)
+    for i, bot in ipairs(botPlayers) do
+        local path = BUILD_JOB_DIR .. "/" .. bot.Name .. ".txt"
+        pcall(writefile, path, chunks[i] or "")
+    end
+    toast("Assigned build to " .. #botPlayers .. " bot(s) as a team", KOKI_ACCENT, 7)
+end
+
+Commands["savebuild"] = function(sender, args)
+    local name = args[1] or ("build_" .. os.time())
+    local str = _G.__KOKI_LAST_BUILD or _G.buildString
+    local path, info = saveBuild(name, str)
+    if path then toast("Saved " .. path .. " (" .. tostring(info) .. " blocks)", KOKI_ACCENT, 8)
+    else toast("Save failed: " .. tostring(info), Color3.fromRGB(255, 80, 80), 8) end
+end
+Commands["builds"] = function()
+    local b = listBuilds()
+    toast(#b == 0 and "No saved builds yet" or ("Saved builds: " .. table.concat(b, ", ")), KOKI_ACCENT, 8)
 end
 
 --------------------------------------------------------------------------------
@@ -3956,6 +4083,31 @@ if not IS_MAIN and FILE_API then
 end
 
 --------------------------------------------------------------------------------
+-- BOT-SIDE: BUILD JOB IPC - poll for a build slice the main assigned to this bot,
+-- build it, then delete the job file. Bots run at ~1 FPS so polling is slow.
+--------------------------------------------------------------------------------
+if not IS_MAIN and FILE_API then
+    task.spawn(function()
+        local jobPath = REGISTRY_FOLDER .. "/buildjobs/" .. LocalPlayer.Name .. ".txt"
+        task.wait(math.random(8, 20))
+        while ALIVE do
+            task.wait(math.random(3, 6))
+            pcall(function()
+                local exists = true
+                if typeof(isfile) == "function" then exists = isfile(jobPath) end
+                if not exists then return end
+                local ok, chunk = pcall(readfile, jobPath)
+                if not ok or not chunk then return end
+                pcall(delfile, jobPath)   -- claim it so we don't rebuild it next poll
+                if #chunk >= 5 and not AutoBuildRunning then
+                    runAutoBuild(chunk)
+                end
+            end)
+        end
+    end)
+end
+
+--------------------------------------------------------------------------------
 -- KOKICHI OMA THEMED MAIN ACCOUNT UI
 --------------------------------------------------------------------------------
 if IS_MAIN then
@@ -4480,7 +4632,7 @@ if IS_MAIN then
         local buildL = tabs.build:Section({ Side = "Left" })
         buildL:Header({ Name = "Auto Build" })
         local buildStr = ""
-        buildL:Input({
+        local pasteBox = buildL:Input({
             Name = "Build Paste",
             Placeholder = "paste build string here...",
             AcceptedCharacters = "All",
@@ -4489,11 +4641,105 @@ if IS_MAIN then
         }, "AutoBuildPaste")
         buildL:Button({ Name = "BUILD", Callback = function() runAutoBuild(buildStr) end })
         buildL:Button({ Name = "STOP BUILD", Callback = function() stopAutoBuild() end })
+        buildL:Divider()
+        buildL:Header({ Name = "Save Build (.kokichi)" })
+        local saveName = ""
+        buildL:Input({
+            Name = "Build Name",
+            Placeholder = "name this build...",
+            AcceptedCharacters = "All",
+            Callback = function(t) saveName = t end,
+            onChanged = function(t) saveName = t end,
+        }, "SaveBuildName")
+        buildL:Button({ Name = "SAVE BUILD", Callback = function()
+            -- save whatever's in the paste box, or the last export if the box is empty
+            local str = (buildStr and #buildStr >= 5) and buildStr or (_G.__KOKI_LAST_BUILD or _G.buildString)
+            local nm = (saveName and #saveName:gsub("%s", "") > 0) and saveName or ("build_" .. os.time())
+            local path, info = saveBuild(nm, str)
+            if path then
+                toast("Saved " .. path .. " (" .. tostring(info) .. " blocks)", KOKI_ACCENT, 8)
+                if _G.__KOKI_REFRESH_BUILDS then _G.__KOKI_REFRESH_BUILDS() end
+            else
+                toast("Save failed: " .. tostring(info), Color3.fromRGB(255, 80, 80), 8)
+            end
+        end })
+        buildL:Button({ Name = "EXPORT MY BUILD -> Save box", Callback = function()
+            Commands["export"](LocalPlayer, {})
+            if _G.__KOKI_LAST_BUILD then
+                buildStr = _G.__KOKI_LAST_BUILD
+                pcall(function() pasteBox:UpdateText(_G.__KOKI_LAST_BUILD) end)
+            end
+        end })
+
         local buildR = tabs.build:Section({ Side = "Right" })
-        buildR:Header({ Name = "Export / Copy a Build" })
+        buildR:Header({ Name = "Saved Builds" })
+        local selectedBuild, selectedBot = nil, "All Bots"
+        local buildsDrop = buildR:Dropdown({
+            Name = "Build",
+            Options = listBuilds(),
+            Multi = false,
+            Search = true,
+            Callback = function(sel) selectedBuild = sel end,
+        }, "SavedBuildPick")
+        local botDrop = buildR:Dropdown({
+            Name = "Assign to",
+            Options = (function() local t = { "All Bots" } for _, n in ipairs(getBotNamesInServer()) do t[#t + 1] = n end return t end)(),
+            Multi = false,
+            Search = true,
+            Callback = function(sel) selectedBot = sel or "All Bots" end,
+        }, "AssignBotPick")
+        -- refresh both dropdowns (saved files + live bot list)
+        local function refreshBuildUI()
+            pcall(function() buildsDrop:ClearOptions() buildsDrop:InsertOptions(listBuilds()) end)
+            local bots = { "All Bots" }
+            for _, n in ipairs(getBotNamesInServer()) do bots[#bots + 1] = n end
+            pcall(function() botDrop:ClearOptions() botDrop:InsertOptions(bots) end)
+        end
+        _G.__KOKI_REFRESH_BUILDS = refreshBuildUI
+        buildR:Button({ Name = "Refresh Lists", Callback = refreshBuildUI })
+        buildR:Button({ Name = "LOAD -> Build Paste", Callback = function()
+            if not selectedBuild then toast("Pick a saved build first", Color3.fromRGB(255, 180, 0)) return end
+            local str = loadBuild(selectedBuild)
+            if str then
+                buildStr = str
+                pcall(function() pasteBox:UpdateText(str) end)
+                toast("Loaded '" .. selectedBuild .. "' into Build Paste", KOKI_ACCENT)
+            else
+                toast("Couldn't read that build", Color3.fromRGB(255, 80, 80))
+            end
+        end })
+        buildR:Button({ Name = "BUILD IT (you)", Callback = function()
+            if not selectedBuild then toast("Pick a saved build first", Color3.fromRGB(255, 180, 0)) return end
+            local str = loadBuild(selectedBuild)
+            if str then runAutoBuild(str) end
+        end })
+        buildR:Button({ Name = "ASSIGN TO BOTS (team)", Callback = function()
+            if not selectedBuild then toast("Pick a saved build first", Color3.fromRGB(255, 180, 0)) return end
+            local str = loadBuild(selectedBuild)
+            if not str then toast("Couldn't read that build", Color3.fromRGB(255, 80, 80)) return end
+            local targets
+            if selectedBot == "All Bots" then
+                targets = getBotPlayersInServer()
+            else
+                targets = {}
+                for _, p in ipairs(getBotPlayersInServer()) do
+                    if p.Name:gsub("_", ".") == selectedBot then targets = { p } break end
+                end
+            end
+            assignBuildToBots(str, targets)
+        end })
+        buildR:Button({ Name = "DELETE Build", Callback = function()
+            if not selectedBuild then return end
+            deleteBuild(selectedBuild)
+            toast("Deleted '" .. selectedBuild .. "'", KOKI_ACCENT)
+            refreshBuildUI()
+        end })
+        buildR:Paragraph({ Header = "Bot teamwork", Body = "ASSIGN splits the build between every bot in the server (each builds a different slice, no dogpiling). Bots run at ~1 FPS so give them time. They need the Build tool." })
+        buildR:Divider()
+        buildR:Header({ Name = "Export / Hubs" })
         local exportTarget = ""
         buildR:Input({
-            Name = "Target",
+            Name = "Export Target",
             Placeholder = "username / all / blank = you",
             AcceptedCharacters = "All",
             Callback = function(t) exportTarget = t end,
@@ -4504,9 +4750,6 @@ if IS_MAIN then
             if exportTarget and #exportTarget:gsub("%s", "") > 0 then a = { exportTarget } end
             Commands["export"](LocalPlayer, a)
         end })
-        buildR:Paragraph({ Header = "How Auto Build works", Body = "There's no magic string - you generate one. EXPORT serializes an existing build (yours, a named player's, or 'all') to your clipboard + kokichi_build_export.txt. Paste it into Build Paste on the left and hit BUILD to recreate it anywhere." })
-        buildR:Divider()
-        buildR:Header({ Name = "GrieferHub" })
         buildR:Button({ Name = "Load GrieferHub", Callback = function() loadGriefHub() end })
         buildR:Button({ Name = "Load AGARWARE", Callback = function() loadAgarware() end })
 
