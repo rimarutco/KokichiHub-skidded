@@ -580,40 +580,47 @@ if game.GameId == CARNAGE_GAME then
         pcall(function() p.Enabled = true end)
         if canFireCab then pcall(fireproximityprompt, p) end
     end
-    local function tpCab(p)
-        local root, part = hrpC(), cabPart(p)
-        if root and part then
-            root.CFrame = part.CFrame + Vector3.new(0, 3, 0)
-            task.wait(0.15)
-        end
-    end
+    -- NO TELEPORTING. fireproximityprompt opens the storage server-side from wherever
+    -- you stand (it ignores the distance check), so there's no reason to move you -
+    -- the TP was what flung you across the map to a dorm storage. Everything below
+    -- opens cabinets in place.
     local cabBusy = false
-    local function openAllCabs(withTP)
+    local function openAllCabs()
         if cabBusy then return end
         cabBusy = true
         local cabs = getCabinets()
-        notify("Cabinets", "Opening " .. #cabs .. " in this area...", 3)
+        notify("Cabinets", "Opening " .. #cabs .. " (no move)...", 3)
         for _, p in ipairs(cabs) do
-            if withTP then tpCab(p) end
             openCab(p)
             task.wait(0.30)
         end
         notify("Cabinets", "Done - opened " .. #cabs .. ".", 3)
         cabBusy = false
     end
-    makeButton("Open ALL Cabinets", function()
+    local NEAR_RADIUS = 45  -- studs = roughly "this room / area"
+    makeButton("Open ALL Cabinets (map)", function()
         if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
-        task.spawn(function() openAllCabs(false) end)
+        task.spawn(openAllCabs)
     end)
-    makeButton("TP + Open ALL Cabinets", function()
+    makeButton("Open Cabinets Near Me", function()
         if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
-        task.spawn(function() openAllCabs(true) end)
+        task.spawn(function()
+            local root = hrpC(); if not root then return end
+            local n = 0
+            for _, p in ipairs(getCabinets()) do
+                local part = cabPart(p)
+                if part and (part.Position - root.Position).Magnitude <= NEAR_RADIUS then
+                    openCab(p); n += 1; task.wait(0.2)
+                end
+            end
+            notify("Cabinets", n > 0 and ("Opened " .. n .. " near you.")
+                or ("Nothing within " .. NEAR_RADIUS .. " studs."), 3)
+        end)
     end)
     makeButton("Open Nearest Cabinet", function()
         if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
         task.spawn(function()
-            local root = hrpC()
-            if not root then return end
+            local root = hrpC(); if not root then return end
             local best, bestD
             for _, p in ipairs(getCabinets()) do
                 local part = cabPart(p)
@@ -623,10 +630,10 @@ if game.GameId == CARNAGE_GAME then
                 end
             end
             if best then
-                notify("Cabinets", "Nearest @ " .. math.floor(bestD) .. " studs", 3)
-                tpCab(best); openCab(best)
+                notify("Cabinets", "Opened nearest @ " .. math.floor(bestD) .. " studs (no TP)", 3)
+                openCab(best)
             else
-                notify("Cabinets", "No cabinets found nearby.", 3)
+                notify("Cabinets", "No cabinets found.", 3)
             end
         end)
     end)
