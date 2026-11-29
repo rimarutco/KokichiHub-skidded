@@ -4237,8 +4237,14 @@ if IS_MAIN then
         task.wait(15)
         if not ALIVE then return end
         sendChatMessage("(Kokichi.Hub V3) Made By Kimaru :D")
-        task.wait(5)
-        if ALIVE then loadGriefHub() end   -- GrieferHub 5s after the chat message
+        -- GrieferHub no longer auto-loads: running it on top of KokichiHub was a
+        -- second full hub (ESP/loops) = the main-account lag. It's button-only now
+        -- ("Load GrieferHub" / !griefhub). Set getgenv().AutoGriefHub = true above
+        -- the loadstring if you really want it to auto-load like before.
+        if ALIVE and ENV.AutoGriefHub == true then
+            task.wait(5)
+            loadGriefHub()
+        end
     end)
 
 
