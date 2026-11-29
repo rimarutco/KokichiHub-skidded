@@ -542,36 +542,75 @@ if game.GameId == CARNAGE_GAME then
     end)
 
     ---------- CABINETS / STORAGE ----------
-    -- Opening a search-spot cabinet = ReplicatedStorage.Remotes.StorageOpen:InvokeServer(id)
-    -- where id is the cabinet's number (found via remote spy - fireproximityprompt does
-    -- NOTHING in Potassium). No proximity / prompt / teleport: the server opens storage
-    -- #id and gives you the loot from anywhere. So "loot all" just invokes every id in a
-    -- range and the game pops its own "you got X / nothing there" messages.
+    -- Opening a cabinet = ReplicatedStorage.Remotes.StorageOpen:InvokeServer(id). The
+    -- server RANGE-CHECKS it (returns {ok=false,reason="range"} if you're too far), and
+    -- StorageOpen takes only the id - no position to spoof - so you must actually be near
+    -- the cabinet. So we TP to each cabinet, open it (now in range), then put you back at
+    -- your exact start spot. The item is given server-side on ok=true (the game's own
+    -- "you got X" popup won't show since we bypass its client code, so we count instead).
     local function storageRemote()
         local r = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
         return r and r:FindFirstChild("StorageOpen")
     end
+    local function hrpC()
+        local c = LocalPlayer.Character
+        return c and c:FindFirstChild("HumanoidRootPart")
+    end
+    -- every cabinet's base part (models named "Cabinet" or under a "...SearchingSpots" folder)
+    local function cabinetParts()
+        local parts = {}
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then
+                local node, hit = d.Parent, false
+                for _ = 1, 10 do
+                    if not node then break end
+                    local n = node.Name
+                    if n == "Cabinet" or (type(n) == "string" and n:find("SearchingSpots", 1, true)) then hit = true break end
+                    node = node.Parent
+                end
+                if hit then
+                    local part = (d.Parent and d.Parent:IsA("BasePart")) and d.Parent
+                        or (d:FindFirstAncestorWhichIsA("Model") and d:FindFirstAncestorWhichIsA("Model"):FindFirstChildWhichIsA("BasePart"))
+                    if part then parts[#parts + 1] = part end
+                end
+            end
+        end
+        return parts
+    end
     local cabBusy = false
-    local function lootAll(maxId)
+    local MAX_ID = 24  -- probe this many storage ids at each cabinet
+    local function lootSweep()
         if cabBusy then return end
         local remote = storageRemote()
         if not remote then notify("Cabinets", "StorageOpen remote not found.", 4) return end
+        local root = hrpC()
+        if not root then notify("Cabinets", "No character.", 4) return end
         cabBusy = true
-        notify("Cabinets", "Looting storage 1.." .. maxId .. " ...", 3)
-        local hits = 0
-        for i = 1, maxId do
-            local ok = pcall(function() remote:InvokeServer(i) end)
-            if ok then hits += 1 end
-            task.wait(0.12)
+        local startCF = root.CFrame
+        local cabs = cabinetParts()
+        notify("Cabinets", "Sweeping " .. #cabs .. " cabinets...", 3)
+        local looted, got = {}, 0
+        for _, part in ipairs(cabs) do
+            root = hrpC(); if not root then break end
+            root.CFrame = part.CFrame + Vector3.new(0, 3, 0)
+            task.wait(0.18)  -- let the server see the new position
+            for id = 1, MAX_ID do
+                if not looted[id] then
+                    local ok, res = pcall(function() return remote:InvokeServer(id) end)
+                    if ok and type(res) == "table" and res.ok then
+                        looted[id] = true; got += 1
+                        break  -- found this cabinet's id
+                    end
+                end
+            end
         end
-        notify("Cabinets", "Done - invoked " .. hits .. " storages.", 4)
+        root = hrpC()
+        if root then root.CFrame = startCF end  -- back to start
+        notify("Cabinets", "Looted " .. got .. " cabinets - back at your spot.", 6)
         cabBusy = false
     end
-    makeButton("Loot ALL Cabinets", function()
-        task.spawn(function() lootAll(80) end)
-    end)
-    makeButton("Loot Cabinets (1-40, quick)", function()
-        task.spawn(function() lootAll(40) end)
+    makeButton("Loot ALL Cabinets (auto-sweep)", function()
+        task.spawn(lootSweep)
     end)
 
     ---------- INFINITE YIELD ----------
