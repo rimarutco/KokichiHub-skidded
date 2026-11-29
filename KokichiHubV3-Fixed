@@ -549,14 +549,21 @@ if game.GameId == CARNAGE_GAME then
         local c = LocalPlayer.Character
         return c and c:FindFirstChild("HumanoidRootPart")
     end
-    -- A cabinet prompt = ObjectText "Storage" AND/OR sits inside a "StorageSystem"
-    -- model. NOT by name "InputPrompt" - that name is shared by doors & every
-    -- other interact in CARNAGE (that was the "TPed to all interacts" bug).
+    -- Real LOOT cabinets live under "...SearchingSpots" folders (one per area:
+    -- Area1SearchingSpots, Area2..., etc.) as models named "Cabinet" with an
+    -- Action="Interact" prompt. That's the "you got an item / nothing there"
+    -- container - NOT the dorm "Storage" drawer (personal storage, no loot).
+    -- Walk the ancestors looking for a Cabinet model or a SearchingSpots folder.
     local function isCabinetPrompt(d)
-        local isStorage = false
-        pcall(function() if d.ObjectText == "Storage" then isStorage = true end end)
-        if isStorage then return true end
-        if d:FindFirstAncestor("StorageSystem") then return true end
+        local node = d.Parent
+        for _ = 1, 10 do
+            if not node then break end
+            local n = node.Name
+            if n == "Cabinet" or (type(n) == "string" and n:find("SearchingSpots", 1, true)) then
+                return true
+            end
+            node = node.Parent
+        end
         return false
     end
     local function getCabinets()
