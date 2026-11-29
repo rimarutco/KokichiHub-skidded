@@ -541,6 +541,96 @@ if game.GameId == CARNAGE_GAME then
         end
     end)
 
+    ---------- CABINETS / STORAGE ----------
+    -- Opens CARNAGE storage cabinets SERVER-SIDE via their prompt (legit trigger,
+    -- bypasses distance). Throttled 0.30s between each so it can't freeze the
+    -- client. Scans live every press, so it works across all 4 areas as you move.
+    local function hrpC()
+        local c = LocalPlayer.Character
+        return c and c:FindFirstChild("HumanoidRootPart")
+    end
+    -- A cabinet prompt = ObjectText "Storage" AND/OR sits inside a "StorageSystem"
+    -- model. NOT by name "InputPrompt" - that name is shared by doors & every
+    -- other interact in CARNAGE (that was the "TPed to all interacts" bug).
+    local function isCabinetPrompt(d)
+        local isStorage = false
+        pcall(function() if d.ObjectText == "Storage" then isStorage = true end end)
+        if isStorage then return true end
+        if d:FindFirstAncestor("StorageSystem") then return true end
+        return false
+    end
+    local function getCabinets()
+        local t = {}
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and isCabinetPrompt(d) then
+                table.insert(t, d)
+            end
+        end
+        return t
+    end
+    local function cabPart(p)
+        local par = p.Parent
+        if par and par:IsA("BasePart") then return par end
+        local m = p:FindFirstAncestorWhichIsA("Model")
+        if m then return m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart") end
+        return nil
+    end
+    local canFireCab = (typeof(fireproximityprompt) == "function")
+    local function openCab(p)
+        pcall(function() p.Enabled = true end)
+        if canFireCab then pcall(fireproximityprompt, p) end
+    end
+    local function tpCab(p)
+        local root, part = hrpC(), cabPart(p)
+        if root and part then
+            root.CFrame = part.CFrame + Vector3.new(0, 3, 0)
+            task.wait(0.15)
+        end
+    end
+    local cabBusy = false
+    local function openAllCabs(withTP)
+        if cabBusy then return end
+        cabBusy = true
+        local cabs = getCabinets()
+        notify("Cabinets", "Opening " .. #cabs .. " in this area...", 3)
+        for _, p in ipairs(cabs) do
+            if withTP then tpCab(p) end
+            openCab(p)
+            task.wait(0.30)
+        end
+        notify("Cabinets", "Done - opened " .. #cabs .. ".", 3)
+        cabBusy = false
+    end
+    makeButton("Open ALL Cabinets", function()
+        if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
+        task.spawn(function() openAllCabs(false) end)
+    end)
+    makeButton("TP + Open ALL Cabinets", function()
+        if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
+        task.spawn(function() openAllCabs(true) end)
+    end)
+    makeButton("Open Nearest Cabinet", function()
+        if not canFireCab then notify("Cabinets", "No fireproximityprompt in this executor.", 4) return end
+        task.spawn(function()
+            local root = hrpC()
+            if not root then return end
+            local best, bestD
+            for _, p in ipairs(getCabinets()) do
+                local part = cabPart(p)
+                if part then
+                    local d = (part.Position - root.Position).Magnitude
+                    if not bestD or d < bestD then bestD, best = d, p end
+                end
+            end
+            if best then
+                notify("Cabinets", "Nearest @ " .. math.floor(bestD) .. " studs", 3)
+                tpCab(best); openCab(best)
+            else
+                notify("Cabinets", "No cabinets found nearby.", 3)
+            end
+        end)
+    end)
+
     ---------- INFINITE YIELD ----------
     makeButton("Infinite Yield (Admin)", function()
         local ok = pcall(function()
@@ -561,14 +651,10 @@ if game.GameId == CARNAGE_GAME then
         else notify("Evil Carnage", "Failed to load (HttpGet blocked?)", 4) end
     end)
 
-    -- auto-run the full Evil Carnage hub alongside this one
-    task.spawn(function()
-        local ok = pcall(function()
-            loadstring(game:HttpGet(
-                "https://raw.githubusercontent.com/ItsBetter2Cheat/Carnage/refs/heads/main/EvilCarnage.txt"))()
-        end)
-        notify("Evil Carnage", ok and "Auto-loaded." or "Auto-load failed (HttpGet?)", 4)
-    end)
+    -- Evil Carnage is BUTTON-ONLY now. It used to auto-run here, but it's a big
+    -- third-party hub and injecting it on everyone who ran the loadstring was
+    -- lagging / bricking people's clients ("roblox unplayable"). Click the
+    -- "Load Evil Carnage" button above if you actually want it.
 
     notify("Kokichi.Hub V3", "CARNAGE loaded - Made By Kimaru :D", 5)
     return
@@ -1787,24 +1873,23 @@ end
 --------------------------------------------------------------------------------
 -- MEMORY/CPU SAVING - BOTS ONLY
 --------------------------------------------------------------------------------
-if not IS_MAIN then
-    pcall(function() if setfpscap then setfpscap(5) end end)
-    pcall(function()
-        local US = UserSettings():GetService("UserGameSettings")
-        US.MasterVolume = 0
-        US.GraphicsQualityLevel = 1
-    end)
-    pcall(function()
-        settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
-    end)
+-- BOT LITE MODE: alts run at 5 FPS, muted, with 3D rendering OFF so you can run
+-- a whole swarm on one PC. That's what "makes the game unplayable" for anyone who
+-- runs the loadstring as a non-main. Now it's controllable:
+--   * set  getgenv().LiteBots = false  above the loadstring to never apply it
+--   * live toggle from the main:  !wake [bot|all]  (screen back) / !sleep [bot|all]
+local BOT_LITE = (ENV.LiteBots ~= false) and (ENV.BotLite ~= false)
+
+local function applyLite()
+    -- SESSION-ONLY. A plain rejoin fully undoes everything here. This used to
+    -- also set UserGameSettings.GraphicsQualityLevel / MasterVolume / the client
+    -- Rendering.QualityLevel - but Roblox SAVES those to the Windows profile, so
+    -- they persisted across sessions AND reinstalls and actually bricked people
+    -- who ran the loadstring. Those persistent writes are removed. Lite mode now
+    -- only uses things that reset when the client restarts.
+    pcall(function() if setfpscap then setfpscap(5) end end)       -- resets on restart
     pcall(function() game:GetService("VRService").VREnabled = false end)
-    pcall(function()
-        local L = game:GetService("Lighting")
-        L.GlobalShadows = false
-        L.FogEnd = 9e9
-        L.Brightness = 1
-    end)
-    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+    pcall(function() RunService:Set3dRenderingEnabled(false) end)  -- reverts on rejoin
 
     task.spawn(function()
         local char = Bot_Plr.Character or Bot_Plr.CharacterAdded:Wait()
@@ -1820,7 +1905,26 @@ if not IS_MAIN then
         local hum = char:FindFirstChildOfClass("Humanoid")
         if hum then for _, t in ipairs(hum:GetPlayingAnimationTracks()) do t:Stop(0) end end
     end)
+end
 
+-- give a bot its screen / FPS / sound back (animations return on next respawn).
+-- Also actively HEALS the persistent graphics damage older builds left behind:
+-- resets the SAVED quality to Automatic so a machine that got pinned to minimum
+-- is put back to normal. So anyone bricked by an old build can run this build +
+-- !wake to undo it.
+local function restoreLite()
+    pcall(function() if setfpscap then setfpscap(0) end end)  -- 0 = uncapped
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    pcall(function()
+        local US = UserSettings():GetService("UserGameSettings")
+        US.SavedQualityLevel = Enum.SavedQualitySetting.Automatic
+        US.MasterVolume = 0.5
+    end)
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic end)
+end
+
+if not IS_MAIN and BOT_LITE then
+    applyLite()
 end
 
 --------------------------------------------------------------------------------
@@ -3525,6 +3629,24 @@ Commands["kill"] = function(sender, args)
     -- broadcast so every bot closes its own client; main hears it too and closes.
     sendChatMessage(PREFIX .. "killself")
     task.delay(0.6, killSelf)  -- fallback in case we don't catch our own message
+end
+
+-- WAKE / SLEEP - restore or re-apply bot lite mode (5fps + screen off) live.
+--   !wake        -> all bots get screen/fps/sound back
+--   !wake name   -> only the bot whose name starts with "name"
+--   !sleep [...]  -> put them back into lite mode
+local function liteTargeted(args)
+    local a = args and args[1]
+    if not a or a:lower() == "all" then return true end
+    return LocalPlayer.Name:lower():sub(1, #a) == a:lower()
+end
+Commands["wake"] = function(sender, args)
+    if IS_MAIN then toast("Waking bots...", KOKI_ACCENT) return end
+    if liteTargeted(args) then restoreLite() end
+end
+Commands["sleep"] = function(sender, args)
+    if IS_MAIN then toast("Sleeping bots...", KOKI_ACCENT) return end
+    if liteTargeted(args) then applyLite() end
 end
 
 --------------------------------------------------------------------------------
