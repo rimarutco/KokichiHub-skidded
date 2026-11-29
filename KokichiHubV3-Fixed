@@ -577,7 +577,15 @@ if game.GameId == CARNAGE_GAME then
     end
     local canFireCab = (typeof(fireproximityprompt) == "function")
     local function openCab(p)
-        pcall(function() p.Enabled = true end)
+        -- Potassium's fireproximityprompt respects MaxActivationDistance / line of
+        -- sight, so firing from across the map did nothing. Blow those open first so
+        -- it triggers no matter where you are. (client-side, resets on rejoin)
+        pcall(function()
+            p.Enabled = true
+            p.RequiresLineOfSight = false
+            p.MaxActivationDistance = 1000000
+            p.HoldDuration = 0
+        end)
         if canFireCab then pcall(fireproximityprompt, p) end
     end
     -- NO TELEPORTING. fireproximityprompt opens the storage server-side from wherever
