@@ -4232,6 +4232,44 @@ end
 --------------------------------------------------------------------------------
 -- KOKICHI OMA THEMED MAIN ACCOUNT UI
 --------------------------------------------------------------------------------
+-- FPS COUNTER (top-right corner, main account only - bots are headless)
+if IS_MAIN then
+    task.spawn(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "KokiFPS"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.Parent = getUIParent()
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0, 84, 0, 24)
+        lbl.Position = UDim2.new(1, -92, 0, 6)
+        lbl.BackgroundColor3 = Color3.fromRGB(13, 8, 20)
+        lbl.BackgroundTransparency = 0.35
+        lbl.Text = "-- FPS"
+        lbl.TextColor3 = Color3.fromRGB(180, 120, 255)
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 14
+        lbl.Parent = sg
+        Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 6)
+        local stroke = Instance.new("UIStroke", lbl)
+        stroke.Color = Color3.fromRGB(120, 60, 200)
+        stroke.Transparency = 0.4
+        local t, frames = os.clock(), 0
+        RunService.RenderStepped:Connect(function()
+            frames += 1
+            local now = os.clock()
+            if now - t >= 0.5 then
+                local fps = math.floor(frames / (now - t) + 0.5)
+                frames, t = 0, now
+                lbl.Text = fps .. " FPS"
+                if fps >= 50 then lbl.TextColor3 = Color3.fromRGB(120, 255, 150)
+                elseif fps >= 25 then lbl.TextColor3 = Color3.fromRGB(255, 220, 120)
+                else lbl.TextColor3 = Color3.fromRGB(255, 110, 110) end
+            end
+        end)
+    end)
+end
+
 if IS_MAIN then
     task.spawn(function()
         task.wait(15)
