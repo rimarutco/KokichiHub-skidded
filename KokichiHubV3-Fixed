@@ -776,11 +776,17 @@ local function sendChatMessage(msg)
 end
 
 local function sendChatBypass(msg)
-    local zwsp = "\226\128\139"
+    -- Hangul Filler (U+3164) renders invisible but the filter counts it as a
+    -- letter, so dropping it inside words breaks banned-word matching while the
+    -- text still reads normally. The old zero-width space (U+200B) no longer
+    -- works: Roblox strips zero-width chars BEFORE filtering, so the word is
+    -- caught anyway. We skip inserting after spaces so word gaps stay clean.
+    local inv = "\227\133\164"
     local bypassed = ""
     for i = 1, #msg do
-        bypassed = bypassed .. msg:sub(i, i)
-        if i < #msg then bypassed = bypassed .. zwsp end
+        local ch = msg:sub(i, i)
+        bypassed = bypassed .. ch
+        if ch ~= " " and i < #msg then bypassed = bypassed .. inv end
     end
     pcall(function()
         TextChatService.TextChannels.RBXGeneral:SendAsync(bypassed)
@@ -2599,6 +2605,105 @@ Commands["unmimic"] = function(sender, args)
     ActiveCommand = nil
     MimicTarget = nil
     if MimicConnection then MimicConnection:Disconnect() MimicConnection = nil end
+end
+
+--------------------------------------------------------------------------------
+-- CHAT SPY: log every player's chat to the console + a small on-screen feed.
+-- Catches messages even with the chat window hidden. Note: the text the server
+-- hands us is already its own filtered copy - a spy can't un-filter what others
+-- send, it just makes sure you SEE everything (and keeps a scrollback).
+--------------------------------------------------------------------------------
+local ChatSpyOn = false
+local ChatSpyConns = {}
+local ChatSpyGui, ChatSpyLabel
+local ChatSpyLines = {}
+local function chatSpyEnsureGui()
+    if not IS_MAIN or ChatSpyGui then return end
+    local ok = pcall(function()
+        ChatSpyGui = Instance.new("ScreenGui")
+        ChatSpyGui.Name = "KokiChatSpy"
+        ChatSpyGui.ResetOnSpawn = false
+        ChatSpyGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        ChatSpyGui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        local frame = Instance.new("Frame", ChatSpyGui)
+        frame.Size = UDim2.fromOffset(360, 180)
+        frame.Position = UDim2.fromScale(0.012, 0.42)
+        frame.BackgroundColor3 = Color3.fromRGB(16, 8, 24)
+        frame.BackgroundTransparency = 0.25
+        frame.BorderSizePixel = 0
+        frame.Active = true
+        frame.Draggable = true
+        Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+        local hdr = Instance.new("TextLabel", frame)
+        hdr.Size = UDim2.new(1, 0, 0, 20)
+        hdr.BackgroundColor3 = Color3.fromRGB(120, 40, 200)
+        hdr.BorderSizePixel = 0
+        hdr.Text = "CHAT SPY"
+        hdr.Font = Enum.Font.GothamBold
+        hdr.TextSize = 12
+        hdr.TextColor3 = Color3.fromRGB(240, 235, 245)
+        Instance.new("UICorner", hdr).CornerRadius = UDim.new(0, 8)
+        ChatSpyLabel = Instance.new("TextLabel", frame)
+        ChatSpyLabel.Size = UDim2.new(1, -12, 1, -26)
+        ChatSpyLabel.Position = UDim2.fromOffset(6, 22)
+        ChatSpyLabel.BackgroundTransparency = 1
+        ChatSpyLabel.Font = Enum.Font.Gotham
+        ChatSpyLabel.TextSize = 12
+        ChatSpyLabel.TextColor3 = Color3.fromRGB(225, 220, 235)
+        ChatSpyLabel.TextXAlignment = Enum.TextXAlignment.Left
+        ChatSpyLabel.TextYAlignment = Enum.TextYAlignment.Top
+        ChatSpyLabel.TextWrapped = true
+        ChatSpyLabel.Text = ""
+    end)
+    if not ok then ChatSpyGui = nil end
+end
+local function chatSpyPush(who, message)
+    local line = who .. ": " .. tostring(message)
+    print("[ChatSpy] " .. line)
+    if not IS_MAIN then return end
+    table.insert(ChatSpyLines, line)
+    while #ChatSpyLines > 12 do table.remove(ChatSpyLines, 1) end
+    if ChatSpyLabel then ChatSpyLabel.Text = table.concat(ChatSpyLines, "\n") end
+end
+local function startChatSpy()
+    if ChatSpyOn then return end
+    ChatSpyOn = true
+    chatSpyEnsureGui()
+    local Players = game:GetService("Players")
+    local function hookPlayer(plr)
+        if plr == LocalPlayer then return end
+        ChatSpyConns[#ChatSpyConns + 1] = plr.Chatted:Connect(function(message)
+            if ChatSpyOn then chatSpyPush(plr.Name, message) end
+        end)
+    end
+    for _, p in ipairs(Players:GetPlayers()) do pcall(hookPlayer, p) end
+    ChatSpyConns[#ChatSpyConns + 1] = Players.PlayerAdded:Connect(function(p)
+        if ChatSpyOn then pcall(hookPlayer, p) end
+    end)
+    -- TextChatService path (also fires for TextChatService-only games)
+    pcall(function()
+        ChatSpyConns[#ChatSpyConns + 1] = TextChatService.MessageReceived:Connect(function(m)
+            if not ChatSpyOn then return end
+            local who = (m.TextSource and m.TextSource.Name) or "?"
+            if who ~= LocalPlayer.Name then chatSpyPush(who, m.Text) end
+        end)
+    end)
+    toast("ChatSpy ON", Color3.fromRGB(0, 230, 140), 4)
+end
+local function stopChatSpy()
+    ChatSpyOn = false
+    for _, c in ipairs(ChatSpyConns) do pcall(function() c:Disconnect() end) end
+    ChatSpyConns = {}
+    if ChatSpyGui then pcall(function() ChatSpyGui.Enabled = false end) end
+    toast("ChatSpy OFF", Color3.fromRGB(255, 180, 80), 4)
+end
+-- !chatspy / !chatspy on / !chatspy off
+Commands["chatspy"] = function(sender, args)
+    local a = (args[1] or ""):lower()
+    if a == "off" then stopChatSpy()
+    elseif a == "on" then if ChatSpyGui then ChatSpyGui.Enabled = true end startChatSpy()
+    elseif ChatSpyOn then stopChatSpy()
+    else startChatSpy() end
 end
 
 Commands["equip"] = function(sender, args)
