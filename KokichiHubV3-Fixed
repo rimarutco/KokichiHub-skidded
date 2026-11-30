@@ -2878,8 +2878,65 @@ Commands["agarware"] = function(sender, args) loadAgarware() end
 -- real AUTO BUILD engine (hosted on the VPS): set _G.buildString then run it.
 local AUTOBUILD_URL = "https://cy4n.xyz/koki/autobuild.lua"
 local AutoBuildRunning = false
+-- JSON build export -> the engine's "|RRGGBB<sym>sx,sy,sz.px,py,pz" string.
+-- Accepts one batch object or several concatenated ({...}{...}), each with a
+-- "bricks":[{color,mat,size,pos}] array. Every TCO material is mapped by name so
+-- "all materials" build; an unmapped material falls back to plastic (and is counted).
+local AB_NAME_TO_SYMBOL = {
+    smoothplastic = "!", plastic = "@", ceramictiles = "#", brick = "$",
+    woodplanks = "%", ice = "^", grass = "&", sand = "*", snow = "(",
+    glass = ")", wood = "-", slate = "_", pebble = "=", marble = "+",
+    granite = "[", diamondplate = "]", metal = "{", asphalt = "}",
+    concrete = "~", pavement = "`", neon = "?",
+}
+local function jsonBuildToString(raw)
+    local HttpService = game:GetService("HttpService")
+    local function hex2(n)
+        return string.format("%02X", math.clamp(math.floor((tonumber(n) or 0) + 0.5), 0, 255))
+    end
+    local function fnum(n)
+        n = tonumber(n) or 0
+        if math.abs(n - math.floor(n + 0.5)) < 0.05 then return tostring(math.floor(n + 0.5)) end
+        return string.format("%.1f", n)
+    end
+    local out, total, unknown = {}, 0, 0
+    for chunk in raw:gmatch("%b{}") do
+        if chunk:find('"bricks"', 1, true) then
+            local ok, data = pcall(function() return HttpService:JSONDecode(chunk) end)
+            if ok and type(data) == "table" and type(data.bricks) == "table" then
+                for _, b in ipairs(data.bricks) do
+                    local c = b.color or { 255, 255, 255 }
+                    local s = b.size or { 1, 1, 1 }
+                    local p = b.pos or { 0, 0, 0 }
+                    local sym = AB_NAME_TO_SYMBOL[tostring(b.mat or "SmoothPlastic"):lower()]
+                    if not sym then sym = "!" unknown = unknown + 1 end
+                    local sx = math.max(1, math.floor((tonumber(s[1]) or 1) + 0.5))
+                    local sy = math.max(1, math.floor((tonumber(s[2]) or 1) + 0.5))
+                    local sz = math.max(1, math.floor((tonumber(s[3]) or 1) + 0.5))
+                    out[#out + 1] = "|" .. hex2(c[1]) .. hex2(c[2]) .. hex2(c[3]) .. sym
+                        .. sx .. "," .. sy .. "," .. sz .. "."
+                        .. fnum(p[1]) .. "," .. fnum(p[2]) .. "," .. fnum(p[3])
+                    total = total + 1
+                end
+            end
+        end
+    end
+    return table.concat(out), total, unknown
+end
 local function runAutoBuild(buildStr, offset)
     buildStr = buildStr and (buildStr:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    if buildStr:sub(1, 1) == "{" or buildStr:sub(1, 1) == "[" then
+        local converted, n, unk = jsonBuildToString(buildStr)
+        if n and n > 0 then
+            buildStr = converted
+            toast("Auto Build: JSON -> " .. n .. " blocks"
+                .. (unk > 0 and (" (" .. unk .. " unknown mat -> plastic)") or ""),
+                Color3.fromRGB(0, 230, 140), 6)
+        else
+            toast("Auto Build: JSON had no 'bricks' to build", Color3.fromRGB(255, 120, 120), 6)
+            return
+        end
+    end
     if #buildStr < 5 or buildStr == "PUTPASTEHERE" then
         toast("Auto Build: paste a build string first", Color3.fromRGB(255, 120, 120), 6)
         return
