@@ -4018,35 +4018,77 @@ Commands["stoplag"] = function()
 end
 
 --------------------------------------------------------------------------------
--- PART ABUSER - spams the Build remote on every face of the nearest brick as
--- fast as the frame allows, flooding the server with parts. Harder than the lag
--- machine (which paints/sprays one block) - this is pure part creation. The
--- arg / UI slider sets intensity = how many 6-face build bursts per frame.
+-- PART ABUSER - spams the Build remote on every face of a brick as fast as the
+-- frame allows, flooding the server with parts. Full option set (all live-
+-- toggleable from the Abuse tab or chat):
+--   Intensity  how many 6-face build bursts per frame (1-40)
+--   Giant      also Shape-increase the target each pass -> huge, heavy parts
+--   Spread     cycle EVERY brick on the map (re-pinning to each), not one spot
+--   Paint      neon-toxic + giant #-spray the target -> visual + collision lag
+--   Target     ;partabuse <username> -> spread only over that player's build
+-- Pure part creation (harder than the lag machine, which just dresses one block).
 --------------------------------------------------------------------------------
 local AbuseActive = false
 local AbuseIntensity = 6
+local AbuseGiant = false
+local AbuseSpread = false
+local AbusePaint = false
+local AbuseTargetName = nil
 Commands["partabuse"] = function(sender, args)
     if AbuseActive then toast("Part abuser already running (!stopabuse)", Color3.fromRGB(255, 180, 0)) return end
-    local n = tonumber(args and args[1])
-    if n then AbuseIntensity = math.clamp(math.floor(n), 1, 40) end
-    local block = nearestBrick()
-    if not block then toast("No brick nearby to abuse", Color3.fromRGB(255, 80, 80)) return end
-    local buildEv = getToolRemote("Build")
-    if not buildEv then toast("Need Build tool (;bkit)", Color3.fromRGB(255, 80, 80)) return end
+    -- an arg that is a number sets intensity; a word sets a spread target player
+    for _, a in ipairs(args or {}) do
+        local n = tonumber(a)
+        if n then AbuseIntensity = math.clamp(math.floor(n), 1, 40)
+        elseif #tostring(a) > 0 then AbuseTargetName = tostring(a); AbuseSpread = true end
+    end
+    if not getToolRemote("Build") then toast("Need Build tool (;bkit)", Color3.fromRGB(255, 80, 80)) return end
     local hrp = Bot_Hrp or (Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart"))
-    local savedCF = hrp and hrp.CFrame
+    if not hrp then toast("No character to abuse from", Color3.fromRGB(255, 80, 80)) return end
+    local savedCF = hrp.CFrame
+    -- build the current target list (one brick, or the whole map / a player's build)
+    local function targets()
+        if AbuseSpread then
+            local tp = AbuseTargetName and getPlayerByPrefix(AbuseTargetName) or nil
+            local list = collectBricks(tp, true) or {}
+            if #list > 0 then return list end
+        end
+        local b = nearestBrick()
+        return b and { b } or {}
+    end
+    local list = targets()
+    if #list == 0 then toast("No brick to abuse - stand near a build (;bkit)", Color3.fromRGB(255, 80, 80)) return end
     AbuseActive = true
     ActiveCommand = "partabuse"
-    toast("PART ABUSER ON (x" .. AbuseIntensity .. ") - !stopabuse to stop", Color3.fromRGB(255, 80, 80))
+    toast("PART ABUSER ON (x" .. AbuseIntensity
+        .. (AbuseSpread and (", spread" .. (AbuseTargetName and (":" .. AbuseTargetName) or "")) or "")
+        .. (AbuseGiant and ", giant" or "") .. (AbusePaint and ", paint" or "")
+        .. ") - !stopabuse", Color3.fromRGB(255, 80, 80))
     task.spawn(function()
         local faces = { Enum.NormalId.Front, Enum.NormalId.Right, Enum.NormalId.Back,
             Enum.NormalId.Left, Enum.NormalId.Top, Enum.NormalId.Bottom }
-        -- pin HRP under the block so the server's range check on Build passes
+        local paintEv = getPaintRemote()
+        local shapeEv = getToolRemote("Shape")
+        local acid = Color3.fromRGB(2, 2, 1)
+        local idx, block = 1, list[1]
+        -- pin HRP under the current target so the server's range check on Build passes
         local pin = RunService.RenderStepped:Connect(function()
             if hrp and block and block.Parent then hrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0)) end
         end)
         local shots = 0
-        while AbuseActive and ActiveCommand == "partabuse" and block and block.Parent do
+        while AbuseActive and ActiveCommand == "partabuse" do
+            -- pick / advance the target
+            if AbuseSpread then
+                idx = idx + 1
+                if idx > #list then idx = 1; list = targets() end
+                block = list[idx] or list[1]
+            else
+                block = list[1]
+            end
+            if not (block and block.Parent) then
+                list = targets(); idx = 1; block = list[1]
+                if not block then task.wait(0.1) continue end
+            end
             local ev = getToolRemote("Build")
             if ev then
                 for _ = 1, AbuseIntensity do
@@ -4054,6 +4096,19 @@ Commands["partabuse"] = function(sender, args)
                         pcall(function() ev:FireServer(block, f, block.Position, "normal") end)
                     end
                 end
+            end
+            if AbuseGiant and shapeEv then
+                pcall(function()
+                    shapeEv:FireServer(block, Enum.NormalId.Top, block.Position, "increase")
+                    shapeEv:FireServer(block, Enum.NormalId.Right, block.Position, "increase")
+                    shapeEv:FireServer(block, Enum.NormalId.Back, block.Position, "increase")
+                end)
+            end
+            if AbusePaint and paintEv then
+                pcall(function()
+                    paintEv:FireServer(block, Enum.NormalId.Top, block.Position, BOTH_MODE, acid, "toxic", "")
+                    paintEv:FireServer(block, Enum.NormalId.Front, block.Position, BOTH_MODE, acid, "spray", string.rep("#", 132))
+                end)
             end
             shots = shots + 1
             if shots % 40 == 0 then refreshTool("Build") end
@@ -4065,6 +4120,7 @@ Commands["partabuse"] = function(sender, args)
 end
 Commands["stopabuse"] = function()
     AbuseActive = false
+    AbuseTargetName = nil
     if ActiveCommand == "partabuse" then ActiveCommand = nil end
     toast("Part abuser OFF", KOKI_ACCENT)
 end
@@ -5463,19 +5519,29 @@ if IS_MAIN then
 
         ---------------- ABUSE ----------------
         local abuL = tabs.abuse:Section({ Side = "Left" })
+        abuL:Header({ Name = "Part Abuser" })
+        abuL:Toggle({ Name = "Part Abuser", Default = false, Callback = function(v)
+            if v then Commands["partabuse"](LocalPlayer, {}) else Commands["stopabuse"]() end
+        end })
+        abuL:Slider({ Name = "Intensity", Default = AbuseIntensity, Minimum = 1, Maximum = 40, Precision = 0,
+            Callback = function(v) AbuseIntensity = math.clamp(math.floor(v), 1, 40) end })
+        abuL:Toggle({ Name = "Giant (grow parts huge)", Default = false, Callback = function(v) AbuseGiant = v end })
+        abuL:Toggle({ Name = "Spread (whole map)", Default = false, Callback = function(v) AbuseSpread = v end })
+        abuL:Toggle({ Name = "Paint (toxic + spray)", Default = false, Callback = function(v) AbusePaint = v end })
+        abuL:Input({ Name = "Spread target (optional)", Placeholder = "username - blank = everyone", AcceptedCharacters = "All",
+            Callback = function(t)
+                t = (t or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if #t > 0 then AbuseTargetName = t; AbuseSpread = true else AbuseTargetName = nil end
+            end })
+        abuL:Divider()
         abuL:Header({ Name = "Server Lag" })
         abuL:Toggle({ Name = "Lag Machine", Default = false, Callback = function(v)
             if v then Commands["lag"]() else Commands["stoplag"]() end
         end })
-        abuL:Toggle({ Name = "Part Abuser", Default = false, Callback = function(v)
-            if v then Commands["partabuse"](LocalPlayer, {}) else Commands["stopabuse"]() end
-        end })
-        abuL:Slider({ Name = "Abuse Intensity", Default = AbuseIntensity, Minimum = 1, Maximum = 40, Precision = 0,
-            Callback = function(v) AbuseIntensity = math.clamp(math.floor(v), 1, 40) end })
         abuL:Button({ Name = "STOP Lag + Abuse", Callback = function()
             Commands["stoplag"](); Commands["stopabuse"]()
         end })
-        abuL:Paragraph({ Header = "How to use", Body = "Get the B-Kit first (;bkit) and stand near any brick. Flip a toggle - it pins you to the nearest brick and spams the Build remote to flood the server with parts. Lag Machine also paints/sprays it; Part Abuser is pure part spam (crank Intensity for more). Both auto-stop with the button or Stop All on the Danger tab." })
+        abuL:Paragraph({ Header = "How to use", Body = "Get the B-Kit (;bkit), stand near any brick, flip Part Abuser. It pins you to a brick and floods the Build remote with parts. Options stack and can be toggled live: Intensity = parts per frame, Giant = grow them huge, Spread = hit every brick on the map, Paint = neon-toxic + spray. Type a username in Spread target to only nuke that player's build. Lag Machine is the lighter one-block version. STOP ends both (so does Stop All on the Danger tab)." })
 
         local abuR = tabs.abuse:Section({ Side = "Right" })
         abuR:Header({ Name = "Intro" })
