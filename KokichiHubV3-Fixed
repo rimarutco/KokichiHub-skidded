@@ -4230,7 +4230,9 @@ local function findAndJoin(_placeIdIgnored, username)
                     or (t == 3 and "in Studio") or "offline"
                 break  -- not in a game: retrying won't help
             end
-            local placeId = pres.rootPlaceId or pres.placeId
+            -- gameId belongs to pres.placeId (the exact sub-place she's in, e.g. XL),
+            -- NOT rootPlaceId - using the root place + an XL job id gives err 771.
+            local placeId = pres.placeId or pres.rootPlaceId
             local jobId = pres.gameId
             if not (placeId and jobId) then
                 lastReason = "hid their server (presence privacy)"
