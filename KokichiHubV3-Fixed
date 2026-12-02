@@ -4119,6 +4119,7 @@ end
 --------------------------------------------------------------------------------
 local PROX = "roproxy.com"  -- public Roblox API proxy (executors can't hit roblox.com directly)
 local FindBusy = false
+local FindGentle = false  -- gentle = bigger waits between requests, scans slower but barely lags you
 
 local function resolveUserId(name)
     local Players = game:GetService("Players")
@@ -4178,7 +4179,8 @@ local function findAndJoin(placeId, username)
     local universeId = placeToUniverse(placeId)
     if not universeId then toast("Couldn't resolve that place id", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
 
-    toast("Scanning servers for " .. realName .. "...", KOKI_ACCENT, 5)
+    toast("Scanning servers for " .. realName .. (FindGentle and " (gentle)..." or "..."), KOKI_ACCENT, 5)
+    local gap = FindGentle and 0.9 or 0.25
     local cursor, scanned, found = "", 0, nil
     while not found do
         if not FindBusy then break end  -- cancelled
@@ -4218,12 +4220,12 @@ local function findAndJoin(placeId, username)
                 end
             end
             i += 100
-            task.wait(0.25)
+            task.wait(gap)
         end
 
         cursor = d.nextPageCursor
         if not cursor or cursor == "" then break end
-        task.wait(0.25)
+        task.wait(gap)
     end
 
     if found then
@@ -4255,6 +4257,11 @@ Commands["find"] = function(sender, args)
     task.spawn(function() findAndJoin(placeId, username) end)
 end
 Commands["stopfind"] = function() FindBusy = false toast("Finder stopped", Color3.fromRGB(255, 180, 0)) end
+Commands["findgentle"] = function()
+    FindGentle = not FindGentle
+    toast("Finder gentle mode " .. (FindGentle and "ON (slower, low lag)" or "OFF (fast)"),
+        KOKI_ACCENT, 5)
+end
 
 -- on-screen panel (main account): two boxes + find button
 if IS_MAIN then
@@ -4267,8 +4274,8 @@ if IS_MAIN then
             gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 
             local frame = Instance.new("Frame", gui)
-            frame.Size = UDim2.fromOffset(230, 150)
-            frame.Position = UDim2.fromScale(0.012, 0.64)
+            frame.Size = UDim2.fromOffset(230, 178)
+            frame.Position = UDim2.fromScale(0.012, 0.62)
             frame.BackgroundColor3 = Color3.fromRGB(16, 8, 24)
             frame.BackgroundTransparency = 0.2
             frame.BorderSizePixel = 0
@@ -4317,9 +4324,30 @@ if IS_MAIN then
             btn.AutoButtonColor = true
             Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
 
+            local gentle = Instance.new("TextButton", frame)
+            gentle.Size = UDim2.new(1, -16, 0, 24)
+            gentle.Position = UDim2.fromOffset(8, 122)
+            gentle.BackgroundColor3 = Color3.fromRGB(35, 18, 50)
+            gentle.BorderSizePixel = 0
+            gentle.Font = Enum.Font.GothamSemibold
+            gentle.TextSize = 11
+            gentle.TextColor3 = Color3.fromRGB(235, 225, 245)
+            gentle.AutoButtonColor = true
+            Instance.new("UICorner", gentle).CornerRadius = UDim.new(0, 6)
+            local function syncGentle()
+                gentle.Text = "Gentle scan (low lag): " .. (FindGentle and "ON" or "OFF")
+                gentle.BackgroundColor3 = FindGentle and Color3.fromRGB(40, 80, 50)
+                    or Color3.fromRGB(35, 18, 50)
+            end
+            syncGentle()
+            gentle.MouseButton1Click:Connect(function()
+                FindGentle = not FindGentle
+                syncGentle()
+            end)
+
             local hint = Instance.new("TextLabel", frame)
             hint.Size = UDim2.new(1, -16, 0, 16)
-            hint.Position = UDim2.fromOffset(8, 122)
+            hint.Position = UDim2.fromOffset(8, 150)
             hint.BackgroundTransparency = 1
             hint.Font = Enum.Font.Gotham
             hint.TextSize = 10
