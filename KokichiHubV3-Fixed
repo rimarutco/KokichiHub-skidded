@@ -4147,16 +4147,36 @@ local function thumbHash(url)
     return url:match("rbxcdn%.com/([%w%-_]+)") or url
 end
 
+-- The executor's request() can hit roblox.com directly, so we try that FIRST and
+-- only fall back to the proxy. (roproxy's games subdomain gets Cloudflare-blocked,
+-- which is what broke the scan.) Each helper decodes JSON and returns the table.
+local function getServersPage(placeId, cursor)
+    local HttpService = game:GetService("HttpService")
+    for _, host in ipairs({ "games.roblox.com", "games." .. PROX }) do
+        local url = "https://" .. host .. "/v1/games/" .. placeId
+            .. "/servers/Public?sortOrder=Desc&limit=100&cursor=" .. cursor
+        local b = httpGet(url)
+        local ok, d = pcall(function() return HttpService:JSONDecode(b) end)
+        if ok and type(d) == "table" and d.data then return d end
+    end
+    return nil
+end
+local function postThumbs(reqs)
+    local HttpService = game:GetService("HttpService")
+    for _, host in ipairs({ "thumbnails.roblox.com", "thumbnails." .. PROX }) do
+        local bb = httpPost("https://" .. host .. "/v1/batch", reqs)
+        local ok, db = pcall(function() return HttpService:JSONDecode(bb) end)
+        if ok and type(db) == "table" and db.data then return db end
+    end
+    return nil
+end
+
 -- Get a player's headshot hash from the SAME batch endpoint the server scan uses,
 -- so target and candidates are directly comparable (by userId here, by token there).
 local function headHashByUserId(userId)
-    local HttpService = game:GetService("HttpService")
-    local b = httpPost("https://thumbnails." .. PROX .. "/v1/batch",
-        { { requestId = "t", type = "AvatarHeadShot", targetId = userId,
-            format = "Png", size = "150x150" } })
-    if not b then return nil end
-    local ok, d = pcall(function() return HttpService:JSONDecode(b) end)
-    if ok and d and d.data and d.data[1] and d.data[1].imageUrl and d.data[1].imageUrl ~= "" then
+    local d = postThumbs({ { requestId = "t", type = "AvatarHeadShot",
+        targetId = userId, format = "Png", size = "150x150" } })
+    if d and d.data and d.data[1] and d.data[1].imageUrl and d.data[1].imageUrl ~= "" then
         return thumbHash(d.data[1].imageUrl)
     end
     return nil
@@ -4165,118 +4185,71 @@ end
 local TCO_XL_PLACE = 12943245078    -- The Chosen One XL
 local TCO_MAIN_PLACE = 11137575513  -- The Chosen One (non-XL / main)
 
-local function findAndJoin(placeId, username)
-    if FindBusy then toast("Finder already running", Color3.fromRGB(255, 180, 0)) return end
-    placeId = tonumber(placeId)
-    if not placeId then toast("Bad place id", Color3.fromRGB(255, 80, 80), 5) return end
-    FindBusy = true
+-- Presence tells us a user's exact server (gameId = job id) WITHOUT needing player
+-- tokens (Roblox emptied those from the server list), friends, or the target's
+-- joins being on - and it works through roproxy with no cookie. If presence
+-- exposes the job id, we teleport straight in. It only hides the job id if the
+-- user set their presence/join privacy to restrict it, and nothing can beat that.
+local function getPresence(userId)
     local HttpService = game:GetService("HttpService")
+    for _, host in ipairs({ "presence.roblox.com", "presence." .. PROX }) do
+        local b = httpPost("https://" .. host .. "/v1/presence/users", { userIds = { userId } })
+        local ok, d = pcall(function() return HttpService:JSONDecode(b) end)
+        if ok and d and d.userPresences and d.userPresences[1] then return d.userPresences[1] end
+    end
+    return nil
+end
+
+local function findAndJoin(_placeIdIgnored, username)
+    if FindBusy then toast("Finder already running", Color3.fromRGB(255, 180, 0)) return end
+    FindBusy = true
     local TeleportService = game:GetService("TeleportService")
 
-    toast("Resolving " .. username .. "...", KOKI_ACCENT, 3)
+    toast("Looking up " .. username .. "...", KOKI_ACCENT, 3)
     local uid, realName = resolveUserId(username)
     if not uid then toast("User '" .. username .. "' not found", Color3.fromRGB(255, 80, 80), 5) FindBusy = false return end
     realName = realName or username
 
-    local targetHash = headHashByUserId(uid)
-    if not targetHash then toast("Couldn't get avatar fingerprint (proxy down?)", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
+    local pres = getPresence(uid)
+    if not pres then toast("Couldn't read presence (proxy down - try again)", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
 
-    -- The servers endpoint takes the PLACE id directly (same id you teleport to),
-    -- NOT the universe id - that's the id largestxl uses too.
-    toast("Scanning servers for " .. realName .. (FindGentle and " (gentle)..." or "..."), KOKI_ACCENT, 5)
-    local gap = FindGentle and 0.9 or 0.3
-    local cursor, scanned, pages, found, seen = "", 0, 0, nil, 0
-    while not found do
-        if not FindBusy then break end  -- cancelled
-        local url = "https://games." .. PROX .. "/v1/games/" .. placeId
-            .. "/servers/Public?sortOrder=Desc&limit=100&cursor=" .. cursor
-        -- survive a Cloudflare/empty page: retry a couple times before giving up
-        local d
-        for attempt = 1, 3 do
-            local b = httpGet(url)
-            local ok, dec = pcall(function() return HttpService:JSONDecode(b) end)
-            if ok and type(dec) == "table" and dec.data then d = dec break end
-            task.wait(gap + 0.3)
-        end
-        if not d then break end
-
-        local reqs, ridToServer, rc = {}, {}, 0
-        for _, srv in ipairs(d.data) do
-            if srv.playerTokens then
-                for _, tk in ipairs(srv.playerTokens) do
-                    rc += 1
-                    seen += 1
-                    local rid = tostring(rc)
-                    reqs[#reqs + 1] = { requestId = rid, type = "AvatarHeadShot",
-                        targetId = 0, token = tk, format = "Png", size = "150x150" }
-                    ridToServer[rid] = srv.id
-                end
-            end
-        end
-        scanned += #d.data
-        pages += 1
-
-        local i = 1
-        while i <= #reqs and not found do
-            if not FindBusy then break end
-            local chunk = {}
-            for j = i, math.min(i + 99, #reqs) do chunk[#chunk + 1] = reqs[j] end
-            local bb = httpPost("https://thumbnails." .. PROX .. "/v1/batch", chunk)
-            local okb, db = pcall(function() return HttpService:JSONDecode(bb) end)
-            if okb and db and db.data then
-                for _, item in ipairs(db.data) do
-                    if thumbHash(item.imageUrl) == targetHash then
-                        found = ridToServer[item.requestId]
-                        break
-                    end
-                end
-            end
-            i += 100
-            task.wait(gap)
-        end
-
-        if scanned % 300 < 100 then
-            toast("...scanned " .. scanned .. " servers / " .. seen .. " players", KOKI_ACCENT, 2)
-        end
-        cursor = d.nextPageCursor
-        if not cursor or cursor == "" then break end
-        task.wait(gap)
+    local t = pres.userPresenceType
+    if t ~= 2 then
+        local st = (t == 1 and "online but not in a game")
+            or (t == 3 and "in Studio") or "offline"
+        toast(realName .. " is " .. st .. " right now", Color3.fromRGB(255, 180, 0), 7)
+        FindBusy = false return
     end
 
-    if found then
-        if found == game.JobId then
-            toast(realName .. " is in THIS server already", Color3.fromRGB(0, 230, 140), 6)
-        else
-            toast("Found " .. realName .. " (" .. scanned .. " servers) - joining...",
-                Color3.fromRGB(0, 230, 140), 6)
-            pcall(function() TeleportService:TeleportToPlaceInstance(placeId, found, LocalPlayer) end)
-        end
+    local placeId = pres.rootPlaceId or pres.placeId
+    local jobId = pres.gameId
+    if not (placeId and jobId) then
+        toast(realName .. " is in '" .. tostring(pres.lastLocation or "a game")
+            .. "' but hid their server (presence privacy) - can't join. "
+            .. "Have them set 'who can see me in experiences' to Everyone.",
+            Color3.fromRGB(255, 180, 0), 11)
+        FindBusy = false return
+    end
+
+    if jobId == game.JobId then
+        toast(realName .. " is in THIS server already", Color3.fromRGB(0, 230, 140), 6)
     else
-        toast(realName .. ": no match in " .. scanned .. " servers / " .. seen
-            .. " players. If she's definitely here, she may be in a VIP/private server, or roproxy got rate-limited.",
-            Color3.fromRGB(255, 180, 0), 10)
+        toast("Found " .. realName .. " in " .. tostring(pres.lastLocation or "game") .. " - joining...",
+            Color3.fromRGB(0, 230, 140), 6)
+        pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end)
     end
     FindBusy = false
 end
 
--- !find <username>                -> scan the CURRENT game for them
--- !find <placeId> <username>      -> scan a specific game
+-- !find <username>  (or !join <username>) -> presence-locate them and teleport in.
+-- Ignores any extra args (a username can't start with a space); last token is fine.
 Commands["find"] = function(sender, args)
-    if not args[1] then toast("Usage: !find <placeId> <username>", Color3.fromRGB(255, 180, 0), 6) return end
-    local placeId, username
-    if args[2] and tonumber(args[1]) then
-        placeId, username = args[1], args[2]
-    else
-        placeId, username = game.PlaceId, args[1]
-    end
-    task.spawn(function() findAndJoin(placeId, username) end)
+    local username = args[#args]
+    if not username then toast("Usage: !find <username>", Color3.fromRGB(255, 180, 0), 6) return end
+    task.spawn(function() findAndJoin(nil, username) end)
 end
+Commands["join"] = Commands["find"]
 Commands["stopfind"] = function() FindBusy = false toast("Finder stopped", Color3.fromRGB(255, 180, 0)) end
-Commands["findgentle"] = function()
-    FindGentle = not FindGentle
-    toast("Finder gentle mode " .. (FindGentle and "ON (slower, low lag)" or "OFF (fast)"),
-        KOKI_ACCENT, 5)
-end
 
 -- on-screen panel (main account): two boxes + find button
 if IS_MAIN then
@@ -4289,8 +4262,8 @@ if IS_MAIN then
             gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 
             local frame = Instance.new("Frame", gui)
-            frame.Size = UDim2.fromOffset(230, 178)
-            frame.Position = UDim2.fromScale(0.012, 0.62)
+            frame.Size = UDim2.fromOffset(230, 120)
+            frame.Position = UDim2.fromScale(0.012, 0.66)
             frame.BackgroundColor3 = Color3.fromRGB(16, 8, 24)
             frame.BackgroundTransparency = 0.2
             frame.BorderSizePixel = 0
@@ -4302,34 +4275,29 @@ if IS_MAIN then
             hdr.Size = UDim2.new(1, 0, 0, 22)
             hdr.BackgroundColor3 = Color3.fromRGB(120, 40, 200)
             hdr.BorderSizePixel = 0
-            hdr.Text = "SERVER FINDER"
+            hdr.Text = "PLAYER FINDER"
             hdr.Font = Enum.Font.GothamBold
             hdr.TextSize = 12
             hdr.TextColor3 = Color3.fromRGB(240, 235, 245)
             Instance.new("UICorner", hdr).CornerRadius = UDim.new(0, 8)
 
-            local function box(y, placeholder, default)
-                local b = Instance.new("TextBox", frame)
-                b.Size = UDim2.new(1, -16, 0, 26)
-                b.Position = UDim2.fromOffset(8, y)
-                b.BackgroundColor3 = Color3.fromRGB(35, 18, 50)
-                b.BorderSizePixel = 0
-                b.Font = Enum.Font.Gotham
-                b.TextSize = 12
-                b.TextColor3 = Color3.fromRGB(235, 225, 245)
-                b.PlaceholderText = placeholder
-                b.PlaceholderColor3 = Color3.fromRGB(150, 130, 165)
-                b.Text = default or ""
-                b.ClearTextOnFocus = false
-                Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-                return b
-            end
-            local placeBox = box(28, "place id", tostring(game.PlaceId))
-            local nameBox = box(58, "username", "")
+            local nameBox = Instance.new("TextBox", frame)
+            nameBox.Size = UDim2.new(1, -16, 0, 28)
+            nameBox.Position = UDim2.fromOffset(8, 30)
+            nameBox.BackgroundColor3 = Color3.fromRGB(35, 18, 50)
+            nameBox.BorderSizePixel = 0
+            nameBox.Font = Enum.Font.Gotham
+            nameBox.TextSize = 13
+            nameBox.TextColor3 = Color3.fromRGB(235, 225, 245)
+            nameBox.PlaceholderText = "username"
+            nameBox.PlaceholderColor3 = Color3.fromRGB(150, 130, 165)
+            nameBox.Text = ""
+            nameBox.ClearTextOnFocus = false
+            Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 6)
 
             local btn = Instance.new("TextButton", frame)
-            btn.Size = UDim2.new(1, -16, 0, 28)
-            btn.Position = UDim2.fromOffset(8, 90)
+            btn.Size = UDim2.new(1, -16, 0, 30)
+            btn.Position = UDim2.fromOffset(8, 64)
             btn.BackgroundColor3 = Color3.fromRGB(70, 30, 110)
             btn.BorderSizePixel = 0
             btn.Text = "FIND & JOIN"
@@ -4339,43 +4307,20 @@ if IS_MAIN then
             btn.AutoButtonColor = true
             Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
 
-            local gentle = Instance.new("TextButton", frame)
-            gentle.Size = UDim2.new(1, -16, 0, 24)
-            gentle.Position = UDim2.fromOffset(8, 122)
-            gentle.BackgroundColor3 = Color3.fromRGB(35, 18, 50)
-            gentle.BorderSizePixel = 0
-            gentle.Font = Enum.Font.GothamSemibold
-            gentle.TextSize = 11
-            gentle.TextColor3 = Color3.fromRGB(235, 225, 245)
-            gentle.AutoButtonColor = true
-            Instance.new("UICorner", gentle).CornerRadius = UDim.new(0, 6)
-            local function syncGentle()
-                gentle.Text = "Gentle scan (low lag): " .. (FindGentle and "ON" or "OFF")
-                gentle.BackgroundColor3 = FindGentle and Color3.fromRGB(40, 80, 50)
-                    or Color3.fromRGB(35, 18, 50)
-            end
-            syncGentle()
-            gentle.MouseButton1Click:Connect(function()
-                FindGentle = not FindGentle
-                syncGentle()
-            end)
-
             local hint = Instance.new("TextLabel", frame)
             hint.Size = UDim2.new(1, -16, 0, 16)
-            hint.Position = UDim2.fromOffset(8, 150)
+            hint.Position = UDim2.fromOffset(8, 98)
             hint.BackgroundTransparency = 1
             hint.Font = Enum.Font.Gotham
             hint.TextSize = 10
             hint.TextColor3 = Color3.fromRGB(170, 150, 185)
             hint.TextXAlignment = Enum.TextXAlignment.Left
-            hint.Text = "public servers only - !stopfind to cancel"
+            hint.Text = "joins any game via their presence - no friends needed"
 
             btn.MouseButton1Click:Connect(function()
                 local nm = nameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
-                local pl = placeBox.Text:gsub("%D", "")
                 if #nm == 0 then toast("Type a username first", Color3.fromRGB(255, 180, 0), 4) return end
-                if #pl == 0 then pl = tostring(game.PlaceId) end
-                task.spawn(function() findAndJoin(pl, nm) end)
+                task.spawn(function() findAndJoin(nil, nm) end)
             end)
         end)
         if not ok then warn("[KokiFinder] UI failed to build") end
@@ -5431,24 +5376,17 @@ if IS_MAIN then
         srvR:Divider()
         srvR:Header({ Name = "Player Finder" })
         local finderName = ""
-        local finderXL = (game.PlaceId == TCO_XL_PLACE)
         srvR:Input({
-            Name = "Username to find",
+            Name = "Username to join",
             Placeholder = "their username",
             AcceptedCharacters = "All",
             Callback = function(txt) finderName = (txt or ""):gsub("^%s+", ""):gsub("%s+$", "") end,
         })
-        srvR:Toggle({ Name = "Target XL (off = main/non-XL)", Default = finderXL,
-            Callback = function(v) finderXL = v end })
-        srvR:Toggle({ Name = "Gentle scan (low lag)", Default = true,
-            Callback = function(v) FindGentle = v end })
         srvR:Button({ Name = "Find & Join", Callback = function()
             if #finderName == 0 then toast("Type a username in the box first", Color3.fromRGB(255, 180, 0), 4) return end
-            local place = finderXL and TCO_XL_PLACE or TCO_MAIN_PLACE
-            task.spawn(function() findAndJoin(place, finderName) end)
+            task.spawn(function() findAndJoin(nil, finderName) end)
         end })
-        srvR:Button({ Name = "Stop Find", Callback = function() Commands["stopfind"]() end })
-        srvR:Paragraph({ Header = "How it works", Body = "Scans the chosen game's PUBLIC server list and joins whatever server they're in - works even with their joins OFF. They must be in a public (non-VIP) server. XL = big servers, main = normal." })
+        srvR:Paragraph({ Header = "How it works", Body = "Reads their live presence to find their exact server (any game, XL or not - it auto-detects) and teleports you in. No friending needed and it works with joins OFF. Only fails if they turned off 'who can see me in experiences', or they're offline/not in a game." })
 
         ---------------- SETTINGS ----------------
         local setL = tabs.set:Section({ Side = "Left" })
