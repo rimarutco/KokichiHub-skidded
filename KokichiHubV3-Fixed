@@ -4210,34 +4210,54 @@ local function findAndJoin(_placeIdIgnored, username)
     if not uid then toast("User '" .. username .. "' not found", Color3.fromRGB(255, 80, 80), 5) FindBusy = false return end
     realName = realName or username
 
-    local pres = getPresence(uid)
-    if not pres then toast("Couldn't read presence (proxy down - try again)", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
+    -- Retry: re-read presence each attempt (her server can fill up or change), and
+    -- if the teleport bounces (error 771 = that instance is full/gone) try again
+    -- with her freshest server. A full XL instance (100-cap) is the usual cause.
+    local teleFailed = false
+    local conn = TeleportService.TeleportInitFailed:Connect(function(plr)
+        if plr == LocalPlayer then teleFailed = true end
+    end)
 
-    local t = pres.userPresenceType
-    if t ~= 2 then
-        local st = (t == 1 and "online but not in a game")
-            or (t == 3 and "in Studio") or "offline"
-        toast(realName .. " is " .. st .. " right now", Color3.fromRGB(255, 180, 0), 7)
-        FindBusy = false return
+    local lastReason
+    for attempt = 1, 4 do
+        if not FindBusy then break end
+        local pres = getPresence(uid)
+        if not pres then lastReason = "presence unreadable (proxy)"; task.wait(1.5)
+        else
+            local t = pres.userPresenceType
+            if t ~= 2 then
+                lastReason = (t == 1 and "online but not in a game")
+                    or (t == 3 and "in Studio") or "offline"
+                break  -- not in a game: retrying won't help
+            end
+            local placeId = pres.rootPlaceId or pres.placeId
+            local jobId = pres.gameId
+            if not (placeId and jobId) then
+                lastReason = "hid their server (presence privacy)"
+                break
+            end
+            if jobId == game.JobId then
+                toast(realName .. " is in THIS server already", Color3.fromRGB(0, 230, 140), 6)
+                conn:Disconnect() FindBusy = false return
+            end
+            toast("Joining " .. realName .. " in " .. tostring(pres.lastLocation or "game")
+                .. (attempt > 1 and (" (try " .. attempt .. ")") or "") .. "...",
+                Color3.fromRGB(0, 230, 140), 5)
+            teleFailed = false
+            pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end)
+            -- wait for the teleport to take (we leave) or bounce
+            local t0 = os.clock()
+            while not teleFailed and os.clock() - t0 < 7 do task.wait(0.3) end
+            if not teleFailed then conn:Disconnect() FindBusy = false return end  -- joining / joined
+            lastReason = "that server was full or gone (err 771)"
+            task.wait(1)
+        end
     end
 
-    local placeId = pres.rootPlaceId or pres.placeId
-    local jobId = pres.gameId
-    if not (placeId and jobId) then
-        toast(realName .. " is in '" .. tostring(pres.lastLocation or "a game")
-            .. "' but hid their server (presence privacy) - can't join. "
-            .. "Have them set 'who can see me in experiences' to Everyone.",
-            Color3.fromRGB(255, 180, 0), 11)
-        FindBusy = false return
-    end
-
-    if jobId == game.JobId then
-        toast(realName .. " is in THIS server already", Color3.fromRGB(0, 230, 140), 6)
-    else
-        toast("Found " .. realName .. " in " .. tostring(pres.lastLocation or "game") .. " - joining...",
-            Color3.fromRGB(0, 230, 140), 6)
-        pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end)
-    end
+    conn:Disconnect()
+    toast(realName .. ": couldn't join - " .. tostring(lastReason or "unknown")
+        .. (lastReason and lastReason:find("771") and ". Her instance is full (100 cap) - try again in a bit." or ""),
+        Color3.fromRGB(255, 180, 0), 10)
     FindBusy = false
 end
 
