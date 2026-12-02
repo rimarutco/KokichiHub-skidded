@@ -2106,6 +2106,22 @@ end
 -- root-level file (no subfolder) so writefile never fails on a missing dir
 local FIND_FLAG = "kokichi_findserver.txt"
 local VISITED_FILE = "kokichi_visited_servers.txt"  -- job ids we've already hopped through
+local NOINTRO_FLAG = "kokichi_nointro.txt"           -- present = skip the intro, go straight to the song
+
+-- intro on/off (persists across joins). present file = intro disabled.
+local function introDisabled()
+    if not FILE_API then return false end
+    if typeof(isfile) == "function" then
+        local ok, res = pcall(isfile, NOINTRO_FLAG)
+        return ok and res == true
+    end
+    return pcall(readfile, NOINTRO_FLAG) == true
+end
+local function setIntroDisabled(off)
+    if not FILE_API then return end
+    if off then pcall(writefile, NOINTRO_FLAG, "1")
+    else pcall(delfile, NOINTRO_FLAG) end
+end
 
 -- visited-server helpers (persist across hops so we never revisit the same server)
 local function readVisited()
@@ -4002,6 +4018,77 @@ Commands["stoplag"] = function()
 end
 
 --------------------------------------------------------------------------------
+-- PART ABUSER - spams the Build remote on every face of the nearest brick as
+-- fast as the frame allows, flooding the server with parts. Harder than the lag
+-- machine (which paints/sprays one block) - this is pure part creation. The
+-- arg / UI slider sets intensity = how many 6-face build bursts per frame.
+--------------------------------------------------------------------------------
+local AbuseActive = false
+local AbuseIntensity = 6
+Commands["partabuse"] = function(sender, args)
+    if AbuseActive then toast("Part abuser already running (!stopabuse)", Color3.fromRGB(255, 180, 0)) return end
+    local n = tonumber(args and args[1])
+    if n then AbuseIntensity = math.clamp(math.floor(n), 1, 40) end
+    local block = nearestBrick()
+    if not block then toast("No brick nearby to abuse", Color3.fromRGB(255, 80, 80)) return end
+    local buildEv = getToolRemote("Build")
+    if not buildEv then toast("Need Build tool (;bkit)", Color3.fromRGB(255, 80, 80)) return end
+    local hrp = Bot_Hrp or (Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart"))
+    local savedCF = hrp and hrp.CFrame
+    AbuseActive = true
+    ActiveCommand = "partabuse"
+    toast("PART ABUSER ON (x" .. AbuseIntensity .. ") - !stopabuse to stop", Color3.fromRGB(255, 80, 80))
+    task.spawn(function()
+        local faces = { Enum.NormalId.Front, Enum.NormalId.Right, Enum.NormalId.Back,
+            Enum.NormalId.Left, Enum.NormalId.Top, Enum.NormalId.Bottom }
+        -- pin HRP under the block so the server's range check on Build passes
+        local pin = RunService.RenderStepped:Connect(function()
+            if hrp and block and block.Parent then hrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0)) end
+        end)
+        local shots = 0
+        while AbuseActive and ActiveCommand == "partabuse" and block and block.Parent do
+            local ev = getToolRemote("Build")
+            if ev then
+                for _ = 1, AbuseIntensity do
+                    for _, f in ipairs(faces) do
+                        pcall(function() ev:FireServer(block, f, block.Position, "normal") end)
+                    end
+                end
+            end
+            shots = shots + 1
+            if shots % 40 == 0 then refreshTool("Build") end
+            task.wait()
+        end
+        pin:Disconnect()
+        if hrp and savedCF then hrp.CFrame = savedCF end
+    end)
+end
+Commands["stopabuse"] = function()
+    AbuseActive = false
+    if ActiveCommand == "partabuse" then ActiveCommand = nil end
+    toast("Part abuser OFF", KOKI_ACCENT)
+end
+Commands["abuse"] = Commands["partabuse"]
+Commands["stoppartabuse"] = Commands["stopabuse"]
+
+--------------------------------------------------------------------------------
+-- INTRO controls - skip the one playing now, or turn it off for next time.
+--------------------------------------------------------------------------------
+Commands["skipintro"] = function()
+    local parent = getUIParent()
+    for _, g in ipairs(parent:GetChildren()) do
+        if g.Name == "KokiIntro" then pcall(function() g:Destroy() end) end
+    end
+    for _, s in ipairs(game:GetService("SoundService"):GetChildren()) do
+        if s.Name == "KokiIntroSound" then pcall(function() s:Stop(); s:Destroy() end) end
+    end
+    pcall(startMusic)
+    toast("Intro skipped", KOKI_ACCENT)
+end
+Commands["nointro"] = function() setIntroDisabled(true); toast("Intro OFF for next launch", KOKI_ACCENT) end
+Commands["yesintro"] = function() setIntroDisabled(false); toast("Intro back ON for next launch", KOKI_ACCENT) end
+
+--------------------------------------------------------------------------------
 -- BLACKHOLE: magnet every unanchored dragged part toward a point near you.
 --------------------------------------------------------------------------------
 local BlackholeActive = false
@@ -4984,6 +5071,8 @@ if IS_MAIN then
                 task.wait(1)
                 if _G.__KOKI_PLAY_SONG then startMusic() return end
             end
+        elseif introDisabled() then
+            startMusic()           -- intro turned off: skip straight to the song
         else
             playIntroAndSong()
         end
@@ -5122,6 +5211,7 @@ if IS_MAIN then
             util   = tg:Tab({ Name = "Utility",  Image = ICON.util }),
             build  = tg:Tab({ Name = "Build",    Image = ICON.build }),
             danger = tg:Tab({ Name = "Danger",   Image = ICON.danger }),
+            abuse  = tg:Tab({ Name = "Abuse",    Image = ICON.danger }),
             server = tg:Tab({ Name = "Server",   Image = ICON.server }),
             set    = tg:Tab({ Name = "Settings", Image = ICON.set }),
         }
@@ -5370,6 +5460,31 @@ if IS_MAIN then
                 },
             })
         end })
+
+        ---------------- ABUSE ----------------
+        local abuL = tabs.abuse:Section({ Side = "Left" })
+        abuL:Header({ Name = "Server Lag" })
+        abuL:Toggle({ Name = "Lag Machine", Default = false, Callback = function(v)
+            if v then Commands["lag"]() else Commands["stoplag"]() end
+        end })
+        abuL:Toggle({ Name = "Part Abuser", Default = false, Callback = function(v)
+            if v then Commands["partabuse"](LocalPlayer, {}) else Commands["stopabuse"]() end
+        end })
+        abuL:Slider({ Name = "Abuse Intensity", Default = AbuseIntensity, Minimum = 1, Maximum = 40, Precision = 0,
+            Callback = function(v) AbuseIntensity = math.clamp(math.floor(v), 1, 40) end })
+        abuL:Button({ Name = "STOP Lag + Abuse", Callback = function()
+            Commands["stoplag"](); Commands["stopabuse"]()
+        end })
+        abuL:Paragraph({ Header = "How to use", Body = "Get the B-Kit first (;bkit) and stand near any brick. Flip a toggle - it pins you to the nearest brick and spams the Build remote to flood the server with parts. Lag Machine also paints/sprays it; Part Abuser is pure part spam (crank Intensity for more). Both auto-stop with the button or Stop All on the Danger tab." })
+
+        local abuR = tabs.abuse:Section({ Side = "Right" })
+        abuR:Header({ Name = "Intro" })
+        abuR:Button({ Name = "Skip Intro Now", Callback = function() Commands["skipintro"]() end })
+        abuR:Toggle({ Name = "Disable Intro (next launch)", Default = introDisabled(), Callback = function(v)
+            setIntroDisabled(v)
+            toast(v and "Intro OFF for next launch" or "Intro back ON next launch", KOKI_ACCENT, 3)
+        end })
+        abuR:Paragraph({ Header = "Intro", Body = "Skip Intro Now kills the intro playing right now and starts the song. The toggle remembers your choice - when it's on, every future launch jumps straight to the hub with no cutscene." })
 
         ---------------- SERVER ----------------
         local srvL = tabs.server:Section({ Side = "Left" })
