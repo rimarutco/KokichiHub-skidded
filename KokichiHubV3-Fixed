@@ -4151,14 +4151,8 @@ local function headshotUrl(userId)
     return nil
 end
 
-local function placeToUniverse(placeId)
-    local HttpService = game:GetService("HttpService")
-    local b = httpGet("https://apis." .. PROX .. "/universes/v1/places/" .. placeId .. "/universe")
-    if not b then return nil end
-    local ok, d = pcall(function() return HttpService:JSONDecode(b) end)
-    if ok and d and d.universeId then return d.universeId end
-    return nil
-end
+local TCO_XL_PLACE = 12943245078    -- The Chosen One XL
+local TCO_MAIN_PLACE = 11137575513  -- The Chosen One (non-XL / main)
 
 local function findAndJoin(placeId, username)
     if FindBusy then toast("Finder already running", Color3.fromRGB(255, 180, 0)) return end
@@ -4176,15 +4170,14 @@ local function findAndJoin(placeId, username)
     local targetImg = headshotUrl(uid)
     if not targetImg then toast("Couldn't get avatar fingerprint (proxy down?)", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
 
-    local universeId = placeToUniverse(placeId)
-    if not universeId then toast("Couldn't resolve that place id", Color3.fromRGB(255, 80, 80), 6) FindBusy = false return end
-
+    -- The servers endpoint takes the PLACE id directly (same id you teleport to),
+    -- NOT the universe id - that's the id largestxl uses too.
     toast("Scanning servers for " .. realName .. (FindGentle and " (gentle)..." or "..."), KOKI_ACCENT, 5)
     local gap = FindGentle and 0.9 or 0.25
     local cursor, scanned, found = "", 0, nil
     while not found do
         if not FindBusy then break end  -- cancelled
-        local url = "https://games." .. PROX .. "/v1/games/" .. universeId
+        local url = "https://games." .. PROX .. "/v1/games/" .. placeId
             .. "/servers/Public?sortOrder=Asc&limit=100&cursor=" .. cursor
         local b = httpGet(url)
         local ok, d = pcall(function() return HttpService:JSONDecode(b) end)
@@ -5413,6 +5406,27 @@ if IS_MAIN then
             if v ~= AlertActive then Commands["alerts"]() end
         end })
         srvR:Paragraph({ Header = "Chat Alerts", Body = "Publicly announces in chat when someone disables or paints the B-Kit template, and names the likely suspect." })
+        srvR:Divider()
+        srvR:Header({ Name = "Player Finder" })
+        local finderName = ""
+        local finderXL = (game.PlaceId == TCO_XL_PLACE)
+        srvR:Input({
+            Name = "Username to find",
+            Placeholder = "their username",
+            AcceptedCharacters = "All",
+            Callback = function(txt) finderName = (txt or ""):gsub("^%s+", ""):gsub("%s+$", "") end,
+        })
+        srvR:Toggle({ Name = "Target XL (off = main/non-XL)", Default = finderXL,
+            Callback = function(v) finderXL = v end })
+        srvR:Toggle({ Name = "Gentle scan (low lag)", Default = false,
+            Callback = function(v) FindGentle = v end })
+        srvR:Button({ Name = "Find & Join", Callback = function()
+            if #finderName == 0 then toast("Type a username in the box first", Color3.fromRGB(255, 180, 0), 4) return end
+            local place = finderXL and TCO_XL_PLACE or TCO_MAIN_PLACE
+            task.spawn(function() findAndJoin(place, finderName) end)
+        end })
+        srvR:Button({ Name = "Stop Find", Callback = function() Commands["stopfind"]() end })
+        srvR:Paragraph({ Header = "How it works", Body = "Scans the chosen game's PUBLIC server list and joins whatever server they're in - works even with their joins OFF. They must be in a public (non-VIP) server. XL = big servers, main = normal." })
 
         ---------------- SETTINGS ----------------
         local setL = tabs.set:Section({ Side = "Left" })
