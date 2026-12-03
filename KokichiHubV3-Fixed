@@ -4018,113 +4018,360 @@ Commands["stoplag"] = function()
 end
 
 --------------------------------------------------------------------------------
--- PART ABUSER - spams the Build remote on every face of a brick as fast as the
--- frame allows, flooding the server with parts. Full option set (all live-
--- toggleable from the Abuse tab or chat):
---   Intensity  how many 6-face build bursts per frame (1-40)
---   Giant      also Shape-increase the target each pass -> huge, heavy parts
---   Spread     cycle EVERY brick on the map (re-pinning to each), not one spot
---   Paint      neon-toxic + giant #-spray the target -> visual + collision lag
---   Target     ;partabuse <username> -> spread only over that player's build
--- Pure part creation (harder than the lag machine, which just dresses one block).
+-- PART ABUSER - unanchored part abuse (network-ownership physics exploit; the
+-- "Part Abuse" from AGARWARE, originally by Mental). It raises your client's
+-- SimulationRadius so you own every loose (unanchored, free-floating) part on
+-- the map, then drives each one with a BodyPosition to orbit / ring / tornado /
+-- fling / spell text around a target player. Nothing to do with the Build remote
+-- - it abuses physics replication, so the parts move for everyone in the server.
+-- All options are exposed on PartAbuser.* and wired to the Abuse tab UI.
 --------------------------------------------------------------------------------
-local AbuseActive = false
-local AbuseIntensity = 6
-local AbuseGiant = false
-local AbuseSpread = false
-local AbusePaint = false
-local AbuseTargetName = nil
-Commands["partabuse"] = function(sender, args)
-    if AbuseActive then toast("Part abuser already running (!stopabuse)", Color3.fromRGB(255, 180, 0)) return end
-    -- an arg that is a number sets intensity; a word sets a spread target player
-    for _, a in ipairs(args or {}) do
-        local n = tonumber(a)
-        if n then AbuseIntensity = math.clamp(math.floor(n), 1, 40)
-        elseif #tostring(a) > 0 then AbuseTargetName = tostring(a); AbuseSpread = true end
+local PartAbuser = {}
+do
+    local PA = PartAbuser
+    PA.mode = nil          -- "cof" | "ring" | "tornado" | "fp" | "txt" | nil (off)
+    PA.target = nil        -- Player the parts gather on
+    PA.speed = 4
+    PA.radius = 1000       -- SimulationRadius / pickup radius
+    PA.ring = 10
+    PA.tornado = 10
+    PA.ucf = false         -- use CFrame (stronger fling, more desync)
+    PA.noclip = false
+    PA.text = ""
+    PA.textSize = 4
+    PA.autoText = false
+    PA.flingTarget = nil   -- specific player to fling (nil = everyone but you)
+
+    local own, conns, anchorConns, boolz = {}, {}, {}, {}
+    local running, started = false, false
+    local txtlib, display, uptxt, aop = nil, nil, nil, 0
+
+    local function setRadius()
+        pcall(function() sethiddenproperty(LocalPlayer, "SimulationRadius", PA.radius) end)
     end
-    if not getToolRemote("Build") then toast("Need Build tool (;bkit)", Color3.fromRGB(255, 80, 80)) return end
-    local hrp = Bot_Hrp or (Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart"))
-    if not hrp then toast("No character to abuse from", Color3.fromRGB(255, 80, 80)) return end
-    local savedCF = hrp.CFrame
-    -- build the current target list (one brick, or the whole map / a player's build)
-    local function targets()
-        if AbuseSpread then
-            local tp = AbuseTargetName and getPlayerByPrefix(AbuseTargetName) or nil
-            local list = collectBricks(tp, true) or {}
-            if #list > 0 then return list end
-        end
-        local b = nearestBrick()
-        return b and { b } or {}
-    end
-    local list = targets()
-    if #list == 0 then toast("No brick to abuse - stand near a build (;bkit)", Color3.fromRGB(255, 80, 80)) return end
-    AbuseActive = true
-    ActiveCommand = "partabuse"
-    toast("PART ABUSER ON (x" .. AbuseIntensity
-        .. (AbuseSpread and (", spread" .. (AbuseTargetName and (":" .. AbuseTargetName) or "")) or "")
-        .. (AbuseGiant and ", giant" or "") .. (AbusePaint and ", paint" or "")
-        .. ") - !stopabuse", Color3.fromRGB(255, 80, 80))
-    task.spawn(function()
-        local faces = { Enum.NormalId.Front, Enum.NormalId.Right, Enum.NormalId.Back,
-            Enum.NormalId.Left, Enum.NormalId.Top, Enum.NormalId.Bottom }
-        local paintEv = getPaintRemote()
-        local shapeEv = getToolRemote("Shape")
-        local acid = Color3.fromRGB(2, 2, 1)
-        local idx, block = 1, list[1]
-        -- pin HRP under the current target so the server's range check on Build passes
-        local pin = RunService.RenderStepped:Connect(function()
-            if hrp and block and block.Parent then hrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0)) end
+    local function retain(part)
+        local rt = { part.CanCollide, part.CanTouch, part.CustomPhysicalProperties, part.CollisionGroup or "Default" }
+        pcall(function()
+            part.CustomPhysicalProperties = PhysicalProperties.new(0.01, 0, 0, 0, 0)
+            part.CanCollide = false
+            part.CanTouch = false
         end)
-        local shots = 0
-        while AbuseActive and ActiveCommand == "partabuse" do
-            -- pick / advance the target
-            if AbuseSpread then
-                idx = idx + 1
-                if idx > #list then idx = 1; list = targets() end
-                block = list[idx] or list[1]
+        return rt
+    end
+    local function release(part)
+        local gg = own[part]
+        own[part] = nil
+        if gg then
+            pcall(function()
+                part.CollisionGroup = gg[5]
+                part.CustomPhysicalProperties = gg[4]
+                part.CanCollide = gg[2]
+                part.CanTouch = gg[3]
+            end)
+        end
+        pcall(function() local bp = part:FindFirstChild("bp"); if bp then bp:Destroy() end end)
+    end
+    local function ensureBP(part)
+        local bp = part:FindFirstChild("bp")
+        if not bp then
+            local m = part:GetMass()
+            bp = Instance.new("BodyPosition")
+            bp.Name = "bp"
+            bp.P = m / 0.64e-5
+            bp.D = m / 0.64e-3
+            bp.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+            bp.Parent = part
+        end
+        return bp
+    end
+    local function inAnyChar(v)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p.Character and v:IsDescendantOf(p.Character) then return true end
+        end
+        return false
+    end
+    local function grab(v)
+        if not (v:IsA("BasePart") or v:IsA("UnionOperation")) then return end
+        if inAnyChar(v) then return end
+        local function tryOwn()
+            if v.Anchored == false and not own[v] and not v:IsGrounded() then
+                local rt = retain(v)
+                own[v] = { math.random(1, 10000000) / 100000, rt[1], rt[2], rt[3], rt[4] }
+            end
+        end
+        tryOwn()
+        if not anchorConns[v] then
+            anchorConns[v] = v:GetPropertyChangedSignal("Anchored"):Connect(function()
+                if v.Anchored == false then tryOwn()
+                elseif own[v] then release(v) end
+            end)
+        end
+    end
+    local function nearestFling(pos)
+        local best, bestd
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character and (PA.flingTarget == nil or p == PA.flingTarget) then
+                local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local d = (hrp.Position - pos).Magnitude
+                    if d <= PA.radius and (not bestd or d < bestd) then best, bestd = p, d end
+                end
+            end
+        end
+        return best
+    end
+
+    -- TEXT MODE (lazy-loads the text-to-blocks lib; optional extra) ------------
+    local function loadTxtLib()
+        if txtlib ~= nil then return txtlib end
+        local ok, lib = pcall(function()
+            return loadstring(game:HttpGet("https://rawscripts.net/raw/Universal-Script-Text-to-Blocks-WIP-20736"))()
+        end)
+        txtlib = (ok and lib) or false
+        if not txtlib then toast("Text mode: block lib failed to load", Color3.fromRGB(255, 120, 120), 6) end
+        return txtlib
+    end
+    local function deleteDisplay()
+        if display then
+            pcall(function() if type(deletedisplay) == "function" then deletedisplay(display) end end)
+            display = nil
+        end
+    end
+    local function refreshText(force)
+        local lib = loadTxtLib()
+        if not lib then return false end
+        local char = LocalPlayer.Character
+        if not char then return false end
+        deleteDisplay()
+        local blocks = lib.getblocks(PA.text)
+        local cfr = char:GetPivot()
+        local did, _, cfrtable = lib.displayblocks(blocks, cfr, PA.textSize, true, PA.textSize, 5, 0, false, Enum.Material.ForceField)
+        display = did
+        local newuptxt = {}
+        aop = 0
+        for _, v in pairs(cfrtable) do
+            local x, y, z = v.Position.X, v.Position.Y, v.Position.Z
+            newuptxt[x] = newuptxt[x] or {}
+            newuptxt[x][y] = newuptxt[x][y] or {}
+            newuptxt[x][y][z] = { -1, {} }
+            aop = aop + 1
+        end
+        uptxt = newuptxt
+        return true
+    end
+    local function runText(target)
+        if PA.autoText then refreshText(true) end
+        if not (uptxt and aop and aop > 0) then return end
+        local mcfr = target.Character:GetPivot()
+        local nwo = 0
+        for _ in pairs(own) do nwo = nwo + 1 end
+        local partsper = math.max(1, math.floor(nwo / aop))
+        for part in pairs(own) do
+            if part and part.Parent then
+                local bp = ensureBP(part)
+                local placed = false
+                for x, yt in pairs(uptxt) do
+                    for y, zt in pairs(yt) do
+                        for z, cell in pairs(zt) do
+                            if cell[1] == -1 then cell[1] = partsper end
+                            if not cell[2][part] and cell[1] >= 1 then
+                                cell[1] = cell[1] - 1
+                                cell[2][part] = true
+                                bp.Position = Vector3.new(x, y, z); placed = true; break
+                            elseif cell[2][part] then
+                                bp.Position = Vector3.new(x, y, z); placed = true; break
+                            end
+                        end
+                        if placed then break end
+                    end
+                    if placed then break end
+                end
+                if not placed then bp.Position = (mcfr * CFrame.new(0, 0, -5)).Position end
             else
-                block = list[1]
+                own[part] = nil
             end
-            if not (block and block.Parent) then
-                list = targets(); idx = 1; block = list[1]
-                if not block then task.wait(0.1) continue end
+        end
+    end
+
+    local function tick(dt)
+        setRadius()
+        if PA.noclip and LocalPlayer.Character then
+            for _, d in ipairs(LocalPlayer.Character:GetDescendants()) do
+                if d:IsA("BasePart") then d.CanCollide = false end
             end
-            local ev = getToolRemote("Build")
-            if ev then
-                for _ = 1, AbuseIntensity do
-                    for _, f in ipairs(faces) do
-                        pcall(function() ev:FireServer(block, f, block.Position, "normal") end)
+        end
+        if not running then
+            for part in pairs(own) do release(part) end
+            return
+        end
+        local target = PA.target
+        if not (target and target.Character) then return end
+        if PA.mode == "txt" then runText(target) return end
+        local mcfr = target.Character:GetPivot()
+        local mpos = mcfr.Position
+        for part, data in pairs(own) do
+            if not (part and part.Parent) then
+                own[part] = nil
+            else
+                data[1] = data[1] + dt * PA.speed
+                local bp = ensureBP(part)
+                local ph, pos, mode = data[1], nil, PA.mode
+                if mode == "ring" then
+                    pos = ((CFrame.new(mpos) * CFrame.Angles(0, ph, 0)) * CFrame.new(0, 0, -PA.ring)).Position
+                elseif mode == "tornado" then
+                    local ts = math.max(1, math.floor(PA.tornado))
+                    pos = ((CFrame.new(mpos) * CFrame.Angles(0, ph, 0)) * CFrame.new(0, (ph % ts) - 6, -ts + math.random(ts))).Position
+                elseif mode == "fp" then
+                    local fl = nearestFling(part.Position)
+                    pos = (fl and fl.Character) and (fl.Character:GetPivot() * CFrame.new(0, 0, math.random(-15, 15))).Position or part.Position
+                else -- cof: gather in front of the target
+                    pos = (mcfr * CFrame.new(0, 0, -5)).Position
+                end
+                bp.Position = pos
+                data[6] = pos
+                if PA.ucf then
+                    pcall(function()
+                        part.AssemblyLinearVelocity = Vector3.new(9e9, 9e9, 9e9)
+                        part.CFrame = CFrame.new(pos)
+                    end)
+                end
+            end
+        end
+    end
+
+    function PA.start()
+        if started then return end
+        started = true
+        if PA.target == nil then PA.target = LocalPlayer end
+        for _, v in ipairs(workspace:GetDescendants()) do grab(v) end
+        table.insert(conns, workspace.DescendantAdded:Connect(function(v) grab(v) end))
+        table.insert(conns, RunService.Heartbeat:Connect(tick))
+        table.insert(conns, Players.PlayerRemoving:Connect(function(p)
+            if PA.target == p then PA.target = nil end
+            if PA.flingTarget == p then PA.flingTarget = nil end
+        end))
+    end
+    function PA.setMode(name, on)
+        boolz[name] = on
+        if on then
+            PA.mode = name
+            running = true
+            PA.start()
+            if name == "txt" then refreshText(true) end
+        else
+            PA.mode = nil
+            for k, b in pairs(boolz) do if b then PA.mode = k break end end
+            running = (PA.mode ~= nil)
+            if name == "txt" and PA.mode ~= "txt" then deleteDisplay() end
+        end
+    end
+    function PA.anyOn() return running end
+    function PA.refreshText() refreshText(true) end
+    function PA.pickTarget(after)
+        local mouse = LocalPlayer:GetMouse()
+        toast("Click a player to target...", KOKI_ACCENT, 4)
+        local c
+        c = mouse.Button1Down:Connect(function()
+            local hit, found = mouse.Target, nil
+            if hit then
+                if LocalPlayer.Character and hit:IsDescendantOf(LocalPlayer.Character) then found = LocalPlayer
+                else
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if p ~= LocalPlayer and p.Character and hit:IsDescendantOf(p.Character) then found = p break end
                     end
                 end
             end
-            if AbuseGiant and shapeEv then
-                pcall(function()
-                    shapeEv:FireServer(block, Enum.NormalId.Top, block.Position, "increase")
-                    shapeEv:FireServer(block, Enum.NormalId.Right, block.Position, "increase")
-                    shapeEv:FireServer(block, Enum.NormalId.Back, block.Position, "increase")
-                end)
+            PA.target = found
+            toast(found and ("Target: " .. (found == LocalPlayer and "You" or found.Name)) or "No player clicked", KOKI_ACCENT, 3)
+            if after then pcall(after, found) end
+            c:Disconnect()
+        end)
+    end
+    function PA.setTargetMe() PA.target = LocalPlayer; toast("Target: You", KOKI_ACCENT, 3) end
+    function PA.setTargetName(name)
+        local p = getPlayerByPrefix(name)
+        if p then PA.target = p; toast("Target: " .. p.Name, KOKI_ACCENT, 3)
+        else toast("No player matching '" .. tostring(name) .. "'", Color3.fromRGB(255, 180, 0), 3) end
+    end
+    function PA.setFlingName(name)
+        if not name or #name == 0 then PA.flingTarget = nil; return end
+        PA.flingTarget = getPlayerByPrefix(name)
+    end
+    -- SPAWN BLOCKS (lag-machine style) - feed the abuser its own parts and paint
+    -- them any color. Unanchored ones get grabbed by the engine automatically;
+    -- anchored ones just pile on colored lag.
+    PA.spawnBlocks = false
+    PA.color = Color3.fromRGB(170, 60, 240)
+    local spawning = false
+    local function spawnLoop()
+        if spawning then return end
+        spawning = true
+        task.spawn(function()
+            local hrp = Bot_Hrp or (Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart"))
+            local savedCF = hrp and hrp.CFrame
+            local block = nearestBrick()
+            local pin
+            local function repin()
+                if pin then pin:Disconnect() pin = nil end
+                if hrp and block then
+                    pin = RunService.RenderStepped:Connect(function()
+                        if hrp and block and block.Parent then hrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0)) end
+                    end)
+                end
             end
-            if AbusePaint and paintEv then
-                pcall(function()
-                    paintEv:FireServer(block, Enum.NormalId.Top, block.Position, BOTH_MODE, acid, "toxic", "")
-                    paintEv:FireServer(block, Enum.NormalId.Front, block.Position, BOTH_MODE, acid, "spray", string.rep("#", 132))
-                end)
+            repin()
+            local paintEv = getPaintRemote()
+            local shots = 0
+            while PA.spawnBlocks do
+                if not (block and block.Parent) then block = nearestBrick(); repin() end
+                local ev = getToolRemote("Build")
+                if ev and block and block.Parent then
+                    pcall(function() ev:FireServer(block, Enum.NormalId.Top, block.Position, "normal") end)
+                    if paintEv then
+                        pcall(function() paintEv:FireServer(block, Enum.NormalId.Top, block.Position, BOTH_MODE, PA.color, "neon", "") end)
+                    end
+                end
+                shots = shots + 1
+                if shots % 50 == 0 then refreshTool("Build") end
+                task.wait(0.05)
             end
-            shots = shots + 1
-            if shots % 40 == 0 then refreshTool("Build") end
-            task.wait()
+            if pin then pin:Disconnect() end
+            if hrp and savedCF then hrp.CFrame = savedCF end
+            spawning = false
+        end)
+    end
+    function PA.setSpawn(on)
+        if on and not getToolRemote("Build") then
+            toast("Need the Build tool (;bkit) to spawn blocks", Color3.fromRGB(255, 80, 80), 5)
+            PA.spawnBlocks = false
+            return
         end
-        pin:Disconnect()
-        if hrp and savedCF then hrp.CFrame = savedCF end
-    end)
+        PA.spawnBlocks = on
+        if on then spawnLoop(); toast("Spawning colored blocks...", KOKI_ACCENT, 3)
+        else toast("Stopped spawning blocks", KOKI_ACCENT, 3) end
+    end
+    function PA.setColor(c) PA.color = c end
+
+    function PA.stop()
+        PA.mode = nil
+        running = false
+        PA.spawnBlocks = false
+        for k in pairs(boolz) do boolz[k] = false end
+        deleteDisplay()
+        for part in pairs(own) do release(part) end
+        toast("Part abuser OFF", KOKI_ACCENT)
+    end
 end
-Commands["stopabuse"] = function()
-    AbuseActive = false
-    AbuseTargetName = nil
-    if ActiveCommand == "partabuse" then ActiveCommand = nil end
-    toast("Part abuser OFF", KOKI_ACCENT)
+-- chat shortcuts
+Commands["patarget"] = function(sender, args)
+    local name = args and args[1]
+    if not name or name == "" or name:lower() == "me" or name:lower() == "you" then PartAbuser.setTargetMe()
+    else PartAbuser.setTargetName(name) end
 end
-Commands["abuse"] = Commands["partabuse"]
+Commands["paring"] = function() PartAbuser.setTargetMe(); PartAbuser.setMode("ring", true) end
+Commands["pafling"] = function() PartAbuser.setMode("fp", true) end
+Commands["stopabuse"] = function() PartAbuser.stop() end
+Commands["abuse"] = Commands["paring"]
 Commands["stoppartabuse"] = Commands["stopabuse"]
 
 --------------------------------------------------------------------------------
@@ -5519,38 +5766,64 @@ if IS_MAIN then
 
         ---------------- ABUSE ----------------
         local abuL = tabs.abuse:Section({ Side = "Left" })
-        abuL:Header({ Name = "Part Abuser" })
-        abuL:Toggle({ Name = "Part Abuser", Default = false, Callback = function(v)
-            if v then Commands["partabuse"](LocalPlayer, {}) else Commands["stopabuse"]() end
-        end })
-        abuL:Slider({ Name = "Intensity", Default = AbuseIntensity, Minimum = 1, Maximum = 40, Precision = 0,
-            Callback = function(v) AbuseIntensity = math.clamp(math.floor(v), 1, 40) end })
-        abuL:Toggle({ Name = "Giant (grow parts huge)", Default = false, Callback = function(v) AbuseGiant = v end })
-        abuL:Toggle({ Name = "Spread (whole map)", Default = false, Callback = function(v) AbuseSpread = v end })
-        abuL:Toggle({ Name = "Paint (toxic + spray)", Default = false, Callback = function(v) AbusePaint = v end })
-        abuL:Input({ Name = "Spread target (optional)", Placeholder = "username - blank = everyone", AcceptedCharacters = "All",
+        abuL:Header({ Name = "Part Abuser - Target" })
+        abuL:Button({ Name = "Pick Target (click a player)", Callback = function() PartAbuser.pickTarget() end })
+        abuL:Button({ Name = "Target: Me", Callback = function() PartAbuser.setTargetMe() end })
+        abuL:Input({ Name = "Target by name", Placeholder = "username", AcceptedCharacters = "All",
             Callback = function(t)
                 t = (t or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                if #t > 0 then AbuseTargetName = t; AbuseSpread = true else AbuseTargetName = nil end
+                if #t > 0 then PartAbuser.setTargetName(t) end
             end })
         abuL:Divider()
-        abuL:Header({ Name = "Server Lag" })
-        abuL:Toggle({ Name = "Lag Machine", Default = false, Callback = function(v)
-            if v then Commands["lag"]() else Commands["stoplag"]() end
-        end })
-        abuL:Button({ Name = "STOP Lag + Abuse", Callback = function()
-            Commands["stoplag"](); Commands["stopabuse"]()
-        end })
-        abuL:Paragraph({ Header = "How to use", Body = "Get the B-Kit (;bkit), stand near any brick, flip Part Abuser. It pins you to a brick and floods the Build remote with parts. Options stack and can be toggled live: Intensity = parts per frame, Giant = grow them huge, Spread = hit every brick on the map, Paint = neon-toxic + spray. Type a username in Spread target to only nuke that player's build. Lag Machine is the lighter one-block version. STOP ends both (so does Stop All on the Danger tab)." })
+        abuL:Header({ Name = "Modes (one at a time)" })
+        abuL:Toggle({ Name = "Ring (orbit target)", Default = false, Callback = function(v) PartAbuser.setMode("ring", v) end })
+        abuL:Toggle({ Name = "Tornado", Default = false, Callback = function(v) PartAbuser.setMode("tornado", v) end })
+        abuL:Toggle({ Name = "Cluster (in front)", Default = false, Callback = function(v) PartAbuser.setMode("cof", v) end })
+        abuL:Toggle({ Name = "Fling players", Default = false, Callback = function(v) PartAbuser.setMode("fp", v) end })
+        abuL:Toggle({ Name = "Spell Text", Default = false, Callback = function(v) PartAbuser.setMode("txt", v) end })
+        abuL:Button({ Name = "STOP Part Abuser", Callback = function() PartAbuser.stop() end })
+        abuL:Paragraph({ Header = "How to use", Body = "Pick a target (or Me), then flip ONE mode. It grabs every loose/unanchored part on the map and whips them around the target - orbit, tornado, cluster, or fling players across the map. Spell Text arranges them into whatever you type below. More parts on the map + bigger Pickup Radius = stronger but laggier. Turn a mode off or hit STOP to drop every part back." })
 
         local abuR = tabs.abuse:Section({ Side = "Right" })
-        abuR:Header({ Name = "Intro" })
+        abuR:Header({ Name = "Tuning" })
+        abuR:Slider({ Name = "Speed", Default = 4, Minimum = 0, Maximum = 100, Precision = 0,
+            Callback = function(v) PartAbuser.speed = v end })
+        abuR:Slider({ Name = "Pickup Radius (more = laggier)", Default = 1000, Minimum = 0, Maximum = 2000, Precision = 0,
+            Callback = function(v) PartAbuser.radius = v end })
+        abuR:Slider({ Name = "Ring Size", Default = 10, Minimum = 0, Maximum = 150, Precision = 0,
+            Callback = function(v) PartAbuser.ring = v end })
+        abuR:Slider({ Name = "Tornado Size", Default = 10, Minimum = 0, Maximum = 100, Precision = 0,
+            Callback = function(v) PartAbuser.tornado = v end })
+        abuR:Toggle({ Name = "Use CFrame (stronger fling, buggy)", Default = false, Callback = function(v) PartAbuser.ucf = v end })
+        abuR:Toggle({ Name = "Noclip (parts pass through you)", Default = false, Callback = function(v) PartAbuser.noclip = v end })
+        abuR:Input({ Name = "Fling only (blank = everyone)", Placeholder = "username", AcceptedCharacters = "All",
+            Callback = function(t) PartAbuser.setFlingName((t or ""):gsub("^%s+", ""):gsub("%s+$", "")) end })
+        abuR:Divider()
+        abuR:Header({ Name = "Spawn Blocks (any color)" })
+        local paR, paG, paB = 170, 60, 240
+        local function applyAbuseColor() PartAbuser.setColor(Color3.fromRGB(paR, paG, paB)) end
+        abuR:Slider({ Name = "Red", Default = 170, Minimum = 0, Maximum = 255, Precision = 0, Callback = function(v) paR = math.floor(v); applyAbuseColor() end })
+        abuR:Slider({ Name = "Green", Default = 60, Minimum = 0, Maximum = 255, Precision = 0, Callback = function(v) paG = math.floor(v); applyAbuseColor() end })
+        abuR:Slider({ Name = "Blue", Default = 240, Minimum = 0, Maximum = 255, Precision = 0, Callback = function(v) paB = math.floor(v); applyAbuseColor() end })
+        abuR:Toggle({ Name = "Spawn blocks (feed + lag)", Default = false, Callback = function(v) PartAbuser.setSpawn(v) end })
+        abuR:Paragraph({ Header = "Spawn + color", Body = "Spawns blocks the lag-machine way (needs ;bkit, pins you to the nearest brick) and paints them the RGB color above. Loose ones get sucked into whatever mode is running; the rest just lag the server in your color." })
+        abuR:Divider()
+        abuR:Header({ Name = "Spell Text" })
+        abuR:Input({ Name = "Text", Placeholder = "what to spell", AcceptedCharacters = "All",
+            Callback = function(t) PartAbuser.text = t or ""; if PartAbuser.anyOn() then PartAbuser.refreshText() end end })
+        abuR:Slider({ Name = "Text Size", Default = 4, Minimum = 1, Maximum = 50, Precision = 0,
+            Callback = function(v) PartAbuser.textSize = v; if PartAbuser.anyOn() then PartAbuser.refreshText() end end })
+        abuR:Toggle({ Name = "Auto-reposition text to me", Default = false, Callback = function(v) PartAbuser.autoText = v end })
+        abuR:Divider()
+        abuR:Header({ Name = "Server Lag + Intro" })
+        abuR:Toggle({ Name = "Lag Machine", Default = false, Callback = function(v)
+            if v then Commands["lag"]() else Commands["stoplag"]() end
+        end })
         abuR:Button({ Name = "Skip Intro Now", Callback = function() Commands["skipintro"]() end })
         abuR:Toggle({ Name = "Disable Intro (next launch)", Default = introDisabled(), Callback = function(v)
             setIntroDisabled(v)
             toast(v and "Intro OFF for next launch" or "Intro back ON next launch", KOKI_ACCENT, 3)
         end })
-        abuR:Paragraph({ Header = "Intro", Body = "Skip Intro Now kills the intro playing right now and starts the song. The toggle remembers your choice - when it's on, every future launch jumps straight to the hub with no cutscene." })
 
         ---------------- SERVER ----------------
         local srvL = tabs.server:Section({ Side = "Left" })
