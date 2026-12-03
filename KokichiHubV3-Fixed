@@ -3959,63 +3959,302 @@ local function nearestBrick()
     end
     return best
 end
-Commands["lag"] = function()
-    if LagActive then toast("Lag machine already running (!stoplag)", Color3.fromRGB(255, 180, 0)) return end
-    local block = nearestBrick()
-    if not block then toast("No brick nearby to use", Color3.fromRGB(255, 80, 80)) return end
-    local paintEv = getPaintRemote()
-    local buildEv = getToolRemote("Build")
-    local shapeEv = getToolRemote("Shape")
-    if not paintEv or not buildEv then toast("Need Paint + Build tools (;bkit)", Color3.fromRGB(255, 80, 80)) return end
-    local hrp = Bot_Hrp or (Bot_Plr.Character and Bot_Plr.Character:FindFirstChild("HumanoidRootPart"))
-    local savedCF = hrp and hrp.CFrame
-    LagActive = true
-    ActiveCommand = "lag"
-    toast("LAG MACHINE ON - !stoplag to stop", Color3.fromRGB(255, 80, 80))
-    task.spawn(function()
-        -- pin HRP 20 studs under the block so the server range check passes
-        local pin = RunService.RenderStepped:Connect(function()
-            if hrp and block and block.Parent then hrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0)) end
-        end)
-        local faces = { Enum.NormalId.Front, Enum.NormalId.Right, Enum.NormalId.Back,
-            Enum.NormalId.Left, Enum.NormalId.Top, Enum.NormalId.Bottom }
-        local acid = Color3.fromRGB(2, 2, 1)
-        -- neon + spray every face, grow it big, then spam build
-        pcall(function()
-            for _ = 1, 3 do
-                paintEv:FireServer(block, Enum.NormalId.Top, block.Position, BOTH_MODE, acid, "toxic", "")
+-- Full port of AGARWARE's lag machine. Takes a TCO brick, toxifies it (clear old
+-- sprays -> paint acid-black neon -> unanchor so it gets a Drag -> resize to Block
+-- Size -> spray all 6 faces with 132 '#'), then welds it to your HumanoidRootPart
+-- so it floats with you (others can't see it, and you don't have to stand near it)
+-- and spams the Build remote on it using the live Build-UI mode. Build mode must
+-- be "normal", not "detailed".
+local LagMachine = {}
+do
+    local LM = LagMachine
+    LM.size = 1
+    LM.selected = nil
+    local isSpamming, isProcessing = false, false
+    local currentWeld, weldedBlock, blockOriginalPosition, positionBeforeStop = nil, nil, nil, nil
+    local spamLoop = nil
+    local ACID = Color3.fromRGB(2, 2, 1)
+    local TARGET_MATERIAL = Enum.Material.Neon
+
+    local function char() return LocalPlayer.Character end
+    local function hrp() local c = char(); return c and c:FindFirstChild("HumanoidRootPart") end
+    local function humanoid() local c = char(); return c and c:FindFirstChildOfClass("Humanoid") end
+    local function getBuildTool() return LocalPlayer.Backpack:FindFirstChild("Build") or (char() and char():FindFirstChild("Build")) end
+    local function getBuildEvent() local t = getBuildTool(); return t and t:FindFirstChild("Script") and t.Script:FindFirstChild("Event") end
+    local function getBuildUI() local pg = LocalPlayer:FindFirstChild("PlayerGui"); return pg and pg:FindFirstChild("Build") end
+    local function getPaintTool() return LocalPlayer.Backpack:FindFirstChild("Paint") or (char() and char():FindFirstChild("Paint")) end
+    local function getPaintEvent() local t = getPaintTool(); return t and t:FindFirstChild("Script") and t.Script:FindFirstChild("Event") end
+    local function getShapeTool() return LocalPlayer.Backpack:FindFirstChild("Shape") or (char() and char():FindFirstChild("Shape")) end
+    local function getShapeEvent() local t = getShapeTool(); return t and t:FindFirstChild("Script") and t.Script:FindFirstChild("Event") end
+
+    local function buildModeText()
+        local ui = getBuildUI()
+        local ok, txt = pcall(function() return ui.Button.Text end)
+        if ok and type(txt) == "string" and #txt > 0 then return txt end
+        return "normal"
+    end
+    local function refreshBuildTool()
+        local tool, ui, h = getBuildTool(), getBuildUI(), humanoid()
+        if not (tool and ui and h) then return false end
+        local equipped = char() and char():FindFirstChildOfClass("Tool")
+        h:UnequipTools(); task.wait(0.03)
+        h:EquipTool(tool); RunService.RenderStepped:Wait(); ui.Enabled = true
+        h:UnequipTools(); task.wait(0.05); ui.Enabled = true
+        if equipped and equipped.Parent == LocalPlayer.Backpack then h:EquipTool(equipped) end
+        return true
+    end
+    local function sides(block)
+        return {
+            { Enum.NormalId.Front,  block.Position + (block.CFrame.LookVector * block.Size.Z / 2) },
+            { Enum.NormalId.Right,  block.Position + (block.CFrame.RightVector * block.Size.X / 2) },
+            { Enum.NormalId.Back,   block.Position - (block.CFrame.LookVector * block.Size.Z / 2) },
+            { Enum.NormalId.Left,   block.Position - (block.CFrame.RightVector * block.Size.X / 2) },
+            { Enum.NormalId.Top,    block.Position + (block.CFrame.UpVector * block.Size.Y / 2) },
+            { Enum.NormalId.Bottom, block.Position - (block.CFrame.UpVector * block.Size.Y / 2) },
+        }
+    end
+    local function removeAllSprays(block)
+        local pe = getPaintEvent(); if not pe then return false end
+        for _ = 1, 5 do
+            if not isSpamming then return false end
+            for _, s in ipairs(sides(block)) do
+                if not isSpamming then return false end
+                pcall(function() pe:FireServer(block, s[1], s[2], BOTH_MODE, ACID, "spray", "") end)
+                task.wait(0.02)
             end
-            for _, f in ipairs(faces) do
-                paintEv:FireServer(block, f, block.Position, BOTH_MODE, acid, "spray", string.rep("#", 132))
+        end
+        return true
+    end
+    local function paintAndToxify(block)
+        local c = block.Color
+        local colorOk = (c.R*255>=1 and c.R*255<=3) and (c.G*255>=1 and c.G*255<=3) and (c.B*255>=0 and c.B*255<=2)
+        if colorOk and block.Material == TARGET_MATERIAL then return true end
+        local pe = getPaintEvent(); if not pe then return false end
+        for _ = 1, 5 do
+            if not isSpamming then return false end
+            pcall(function() pe:FireServer(block, Enum.NormalId.Top, block.Position, BOTH_MODE, ACID, "toxic", "") end)
+            task.wait(0.05)
+        end
+        return true
+    end
+    local function unanchorBlock(block)
+        if block:FindFirstChild("Drag") then return true end
+        local pe = getPaintEvent(); if not pe then return false end
+        local bottomPos = block.Position - (block.CFrame.UpVector * block.Size.Y / 2)
+        local t0 = tick()
+        while tick() - t0 < 2 do
+            if not isSpamming then return false end
+            pcall(function() pe:FireServer(block, Enum.NormalId.Bottom, bottomPos, "material", ACID, "anchor", "") end)
+            task.wait(0.25)
+            if block:FindFirstChild("Drag") then return true end
+        end
+        return false
+    end
+    local function resizeBlock(block, targetSize)
+        if block.Size.X==targetSize and block.Size.Y==targetSize and block.Size.Z==targetSize then return true end
+        for _ = 1, 3 do
+            if not isSpamming then return false end
+            local se = getShapeEvent()
+            if not se then
+                local st = getShapeTool()
+                if st and st.Parent == LocalPlayer.Backpack and humanoid() then humanoid():EquipTool(st); task.wait(0.2) end
+                se = getShapeEvent(); if not se then return false end
             end
-        end)
-        if shapeEv then
+            local it = 0
+            while it < 40 do
+                if not isSpamming then return false end
+                local cs = block.Size
+                if cs.X==targetSize and cs.Y==targetSize and cs.Z==targetSize then return true end
+                it = it + 1
+                local pos, size = block.Position, block.Size
+                if cs.X~=targetSize then pcall(function() se:FireServer(block, Enum.NormalId.Right, Vector3.new(pos.X+size.X/2,pos.Y,pos.Z), cs.X<targetSize and "increase" or "decrease") end); task.wait(0.08) end
+                if cs.Y~=targetSize then pcall(function() se:FireServer(block, Enum.NormalId.Top, Vector3.new(pos.X,pos.Y+size.Y/2,pos.Z), cs.Y<targetSize and "increase" or "decrease") end); task.wait(0.08) end
+                if cs.Z~=targetSize then pcall(function() se:FireServer(block, Enum.NormalId.Back, Vector3.new(pos.X,pos.Y,pos.Z-size.Z/2), cs.Z<targetSize and "increase" or "decrease") end); task.wait(0.08) end
+                task.wait(0.2)
+            end
+            task.wait(0.3)
+        end
+        local fs = block.Size
+        return fs.X==targetSize and fs.Y==targetSize and fs.Z==targetSize
+    end
+    local function sprayAllSides(block)
+        local pe = getPaintEvent(); if not pe then return false end
+        local txt = string.rep("#", 132)
+        local maxT = tick() + 5
+        while tick() < maxT do
+            if not isSpamming then return false end
+            local n = 0
+            for _, ch in ipairs(block:GetChildren()) do if ch.Name == "Spray" then n = n + 1 end end
+            if n >= 6 then return true end
+            for _, s in ipairs(sides(block)) do
+                if not isSpamming then return false end
+                pcall(function() pe:FireServer(block, s[1], s[2], BOTH_MODE, ACID, "spray", txt) end)
+                task.wait(0.05)
+            end
+        end
+        return true
+    end
+    local function cleanupWeld()
+        local h = hrp()
+        if h then
+            local fw = h:FindFirstChild("BlockSpamWeld")
+            if fw then fw:Destroy() end
+            for _, ch in ipairs(h:GetChildren()) do
+                if ch:IsA("WeldConstraint") and weldedBlock and (ch.Part0 == weldedBlock or ch.Part1 == weldedBlock) then ch:Destroy() end
+            end
+        end
+        if currentWeld and currentWeld.Parent then currentWeld:Destroy() end
+        currentWeld = nil
+        task.wait(0.15)
+        if weldedBlock and weldedBlock:IsDescendantOf(workspace) then
             pcall(function()
-                for _ = 1, 4 do
-                    shapeEv:FireServer(block, Enum.NormalId.Right, block.Position, "increase")
-                    shapeEv:FireServer(block, Enum.NormalId.Top, block.Position, "increase")
-                    shapeEv:FireServer(block, Enum.NormalId.Back, block.Position, "increase")
-                    task.wait()
+                weldedBlock.CanCollide = true
+                if blockOriginalPosition then
+                    weldedBlock.CFrame = blockOriginalPosition
+                    weldedBlock.AssemblyLinearVelocity = Vector3.zero
+                    weldedBlock.AssemblyAngularVelocity = Vector3.zero
                 end
             end)
         end
-        local shots = 0
-        while LagActive and ActiveCommand == "lag" and block and block.Parent do
-            local ev = getToolRemote("Build")
-            if ev then pcall(function() ev:FireServer(block, Enum.NormalId.Top, block.Position, "normal") end) end
-            shots = shots + 1
-            if shots % 50 == 0 then refreshTool("Build") end
-            task.wait(0.05)
+        weldedBlock = nil; blockOriginalPosition = nil
+    end
+    local function startSpamBuilding(block)
+        if not (getBuildTool() and getBuildUI()) then return false end
+        if not refreshBuildTool() then return false end
+        isSpamming = true
+        spamLoop = task.spawn(function()
+            local rc = 0
+            while isSpamming do
+                if not getBuildTool() then LM.stop() break end
+                if not block or not block:IsDescendantOf(workspace) or not block:FindFirstChild("Drag") then LM.stop() break end
+                local ev = getBuildEvent()
+                if ev then
+                    local pos = _G.BlackholeTargetPosition or block.Position
+                    pcall(function() ev:FireServer(block, Enum.NormalId.Top, pos, buildModeText()) end)
+                else
+                    refreshBuildTool()
+                end
+                rc = rc + 1
+                if rc >= 50 then refreshBuildTool(); rc = 0 end
+                task.wait(0.05)
+            end
+        end)
+        return true
+    end
+    local function processBlock(block)
+        if not block or not block:IsDescendantOf(workspace) then return false end
+        if not (getPaintEvent() and getShapeTool()) then toast("Need Paint+Shape+Build (;bkit)", Color3.fromRGB(255, 80, 80)) return false end
+        local h, myhrp = humanoid(), hrp()
+        if not (h and myhrp) then return false end
+        isProcessing = true; isSpamming = true
+        local previousTool = char():FindFirstChildOfClass("Tool")
+        if not positionBeforeStop then positionBeforeStop = myhrp.CFrame end
+        local originalPosition = positionBeforeStop
+        blockOriginalPosition = block.CFrame
+        myhrp.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0))
+        myhrp.AssemblyLinearVelocity = Vector3.zero
+        local lock = RunService.RenderStepped:Connect(function()
+            local hh = hrp()
+            if block and block:IsDescendantOf(workspace) and hh then
+                hh.CFrame = CFrame.new(block.Position - Vector3.new(0, 20, 0))
+                hh.AssemblyLinearVelocity = Vector3.zero
+            end
+        end)
+        local function abort(msg)
+            lock:Disconnect(); pcall(function() h:UnequipTools() end)
+            local hh = hrp(); if hh then hh.CFrame = originalPosition end
+            if msg then toast(msg, Color3.fromRGB(255, 120, 120), 5) end
+            isProcessing = false
+            return false
         end
-        pin:Disconnect()
-        if hrp and savedCF then hrp.CFrame = savedCF end
-    end)
+        local pt = getPaintTool()
+        if pt and pt.Parent == LocalPlayer.Backpack then h:EquipTool(pt); task.wait(0.3) end
+        if not isSpamming then return abort() end
+        removeAllSprays(block)
+        if not isSpamming then return abort() end
+        if not paintAndToxify(block) then return abort("Lag: paint failed") end
+        if not isSpamming then return abort() end
+        if not unanchorBlock(block) then return abort("Lag: couldn't unanchor block") end
+        if not isSpamming then return abort() end
+        local st = getShapeTool()
+        if st and st.Parent == LocalPlayer.Backpack then h:EquipTool(st); task.wait(0.2) end
+        local resizeOk = resizeBlock(block, LM.size)
+        local pt2 = getPaintTool()
+        if pt2 and pt2.Parent == LocalPlayer.Backpack then h:EquipTool(pt2); task.wait(0.2) end
+        if not isSpamming then return abort() end
+        task.wait(0.1); sprayAllSides(block)
+        if not resizeOk then return abort("Lag: resize failed") end
+        if not isSpamming then return abort() end
+        h:UnequipTools(); task.wait(0.1)
+        if previousTool and previousTool.Parent == LocalPlayer.Backpack then h:EquipTool(previousTool) end
+        lock:Disconnect(); task.wait(0.1)
+        if not isSpamming then local hh = hrp(); if hh then hh.CFrame = originalPosition end return false end
+        block.CanCollide = false
+        local hh = hrp()
+        if hh then hh.CFrame = CFrame.new(block.Position - Vector3.new(0, 8, 0)); hh.AssemblyLinearVelocity = Vector3.zero end
+        task.wait(0.1)
+        local weld = Instance.new("WeldConstraint")
+        weld.Name = "BlockSpamWeld"; weld.Part0 = hrp(); weld.Part1 = block; weld.Parent = hrp()
+        task.wait(0.2)
+        hh = hrp(); if hh then hh.CFrame = originalPosition end
+        currentWeld = weld; weldedBlock = block
+        isProcessing = false
+        if not startSpamBuilding(block) then
+            cleanupWeld()
+            local h2 = hrp(); if h2 then h2.CFrame = originalPosition end
+            return false
+        end
+        return true
+    end
+
+    function LM.running() return isSpamming end
+    function LM.setSize(n) LM.size = math.clamp(math.floor(n), 1, 6) end
+    function LM.pickBlock(after)
+        local mouse = LocalPlayer:GetMouse()
+        toast("Click a brick for the lag machine...", KOKI_ACCENT, 4)
+        local c
+        c = mouse.Button1Down:Connect(function()
+            local t = mouse.Target
+            if t and t:IsA("BasePart") and t.Name == "Brick" then
+                LM.selected = t
+                toast("Lag block selected", KOKI_ACCENT, 3)
+                if after then pcall(after, t) end
+            else
+                toast("That's not a brick - click a Brick", Color3.fromRGB(255, 180, 0), 3)
+            end
+            c:Disconnect()
+        end)
+    end
+    function LM.start(block)
+        if isSpamming then toast("Lag machine already running (!stoplag)", Color3.fromRGB(255, 180, 0)) return end
+        block = block or LM.selected or nearestBrick()
+        if not block then toast("No brick found - stand near one or pick one", Color3.fromRGB(255, 80, 80)) return end
+        if not getBuildTool() then toast("Need the B-Kit (;bkit)", Color3.fromRGB(255, 80, 80)) return end
+        LagActive = true; ActiveCommand = "lag"
+        toast("LAG MACHINE: toxifying block (wait a few sec)...", Color3.fromRGB(255, 80, 80), 5)
+        task.spawn(function()
+            local ok = processBlock(block)
+            if ok then
+                toast("LAG MACHINE ON - block floats with you, spamming", Color3.fromRGB(255, 80, 80), 5)
+            else
+                LagActive = false
+                if ActiveCommand == "lag" then ActiveCommand = nil end
+            end
+        end)
+    end
+    function LM.stop()
+        isSpamming = false; isProcessing = false
+        spamLoop = nil
+        LagActive = false
+        if ActiveCommand == "lag" then ActiveCommand = nil end
+        cleanupWeld()
+        toast("Lag machine OFF", KOKI_ACCENT)
+    end
 end
-Commands["stoplag"] = function()
-    LagActive = false
-    if ActiveCommand == "lag" then ActiveCommand = nil end
-    toast("Lag machine OFF", KOKI_ACCENT)
-end
+Commands["lag"] = function() LagMachine.start() end
+Commands["stoplag"] = function() LagMachine.stop() end
+Commands["lagpick"] = function() LagMachine.pickBlock() end
+Commands["lagsize"] = function(sender, args) local n = tonumber(args and args[1]); if n then LagMachine.setSize(n); toast("Lag block size " .. LagMachine.size, KOKI_ACCENT, 3) end end
 
 --------------------------------------------------------------------------------
 -- PART ABUSER - unanchored part abuse (network-ownership physics exploit; the
@@ -5530,14 +5769,6 @@ if IS_MAIN then
         end
 
         local botR = tabs.bots:Section({ Side = "Right" })
-        botR:Header({ Name = "Arm Bots" })
-        for _, a in ipairs({
-            { "Swords", "sword" }, { "Bows", "bow" }, { "Shotguns", "shotgun" },
-            { "Rockets", "rocket" }, { "Scythes", "scythe" }, { "Disarm", "disarm" },
-        }) do
-            botR:Button({ Name = a[1], Callback = function() targetBots(a[2]) end })
-        end
-        botR:Divider()
         botR:Header({ Name = "Toggles" })
         botR:Toggle({ Name = "Auto Donate", Default = false, Callback = function() broadcast("autodonate") end })
         botR:Toggle({ Name = "Drop on Death", Default = false, Callback = function() broadcast("dropondeath") end })
@@ -5815,10 +6046,16 @@ if IS_MAIN then
             Callback = function(v) PartAbuser.textSize = v; if PartAbuser.anyOn() then PartAbuser.refreshText() end end })
         abuR:Toggle({ Name = "Auto-reposition text to me", Default = false, Callback = function(v) PartAbuser.autoText = v end })
         abuR:Divider()
-        abuR:Header({ Name = "Server Lag + Intro" })
+        abuR:Header({ Name = "Lag Machine" })
         abuR:Toggle({ Name = "Lag Machine", Default = false, Callback = function(v)
-            if v then Commands["lag"]() else Commands["stoplag"]() end
+            if v then LagMachine.start() else LagMachine.stop() end
         end })
+        abuR:Button({ Name = "Pick lag block (click)", Callback = function() LagMachine.pickBlock() end })
+        abuR:Slider({ Name = "Block Size (1 = most lag)", Default = 1, Minimum = 1, Maximum = 6, Precision = 0,
+            Callback = function(v) LagMachine.setSize(v) end })
+        abuR:Paragraph({ Header = "Lag Machine", Body = "Toxifies a brick (paint + unanchor + resize + spray all faces), welds it to float with you so no one sees it and you can walk around, then spams blocks. Needs ;bkit with Build set to NORMAL mode (not detailed). Pick a block or it uses the nearest one. Give it a few seconds to prep before it starts spamming." })
+        abuR:Divider()
+        abuR:Header({ Name = "Intro" })
         abuR:Button({ Name = "Skip Intro Now", Callback = function() Commands["skipintro"]() end })
         abuR:Toggle({ Name = "Disable Intro (next launch)", Default = introDisabled(), Callback = function(v)
             setIntroDisabled(v)
