@@ -15740,6 +15740,7 @@ end
 -- 30fps with the screen optimized. uses the shared KokiKit already in scope.
 do
     local K = KokiKit
+    if type(K) ~= "table" or type(K.tab) ~= "function" then return end -- never crash the hub if the kit isn't ready
     local V, LP, Players, Run = K.values, K.LP, K.Players, K.Run
     local ENV = (typeof(getgenv) == "function" and getgenv()) or _G
     local FILEOK = typeof(writefile) == "function" and typeof(listfiles) == "function"
@@ -15887,6 +15888,7 @@ end
 -- toolkit. uses the shared KokiKit already in scope.
 do
     local K = KokiKit
+    if type(K) ~= "table" or type(K.tab) ~= "function" then return end -- never crash the hub if the kit isn't ready
     local V, LP, Players, Run = K.values, K.LP, K.Players, K.Run
     local UIS = K.svc("UserInputService")
     local Lighting = K.svc("Lighting")
